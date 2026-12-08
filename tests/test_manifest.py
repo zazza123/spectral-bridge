@@ -117,3 +117,33 @@ def test_two_agents_on_one_port_are_refused():
 def test_two_agents_may_both_pick_a_free_port():
     b = {**SPAWNED, "key_env": "KEY_B"}
     assert len(_parse(_agents(a=SPAWNED, b=b)).agents) == 2
+
+
+def test_capture_settings_and_defaults():
+    manifest = _parse(
+        {
+            "defaults": {"capture": "full", "redact": ["User_Email"]},
+            "agents": {"a": SPAWNED, "b": {**EXTERNAL, "capture": "off"}},
+        }
+    )
+    a, b = manifest.agents
+    assert (a.capture, a.redact, a.capture_ttl_hours) == ("full", frozenset({"user_email"}), 24.0)
+    assert b.capture == "off"
+
+
+def test_capture_defaults_to_metadata():
+    assert _parse(_agents(a=SPAWNED)).agents[0].capture == "metadata"
+
+
+@pytest.mark.parametrize(
+    "extra, message",
+    [
+        ({"capture": "bodies"}, "capture must be one of"),
+        ({"redact": "user_email"}, "list of JSON keys"),
+        ({"redact": [""]}, "list of JSON keys"),
+        ({"capture_ttl_hours": 0}, "must be positive"),
+    ],
+)
+def test_bad_capture_settings(extra, message):
+    with pytest.raises(ManifestError, match=message):
+        _parse(_agents(a={**SPAWNED, **extra}))

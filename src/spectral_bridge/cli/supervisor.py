@@ -33,7 +33,13 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from spectral_bridge.cli.adapters import AdapterError, SpawnedAdapter, watch_adapter
+from spectral_bridge.cli.adapters import (
+    AdapterError,
+    SpawnedAdapter,
+    target_timeout_for,
+    watch_adapter,
+)
+from spectral_bridge.cli.capture import CaptureStore, record_to_dict, redact, state_dir
 from spectral_bridge.cli.manifest import AgentSpec, Manifest
 from spectral_bridge.client import RelayClient
 from spectral_bridge.events import (
@@ -72,11 +78,17 @@ def socket_path(name: str) -> Path:
     return socket_dir() / f"{name}.sock"
 
 
+def capture_root(name: str) -> Path:
+    """Where a fleet's capture store lives."""
+    return state_dir() / name / "captures"
+
+
 class AgentRuntime:
     """One agent: its spec, client, adapter, and what it has done so far."""
 
-    def __init__(self, spec: AgentSpec) -> None:
+    def __init__(self, spec: AgentSpec, store: CaptureStore | None = None) -> None:
         self.spec = spec
+        self.store = store
         self.adapter = (
             SpawnedAdapter(
                 spec.adapter,
@@ -122,11 +134,46 @@ class AgentRuntime:
                 self.state = event.state.value
         elif isinstance(event, RequestFinished):
             record = event.record
+            self._capture(record)
             self.records.append(record)
             self.requests_total += 1
             if not record.ok:
                 self.errors_total += 1
                 self.last_error = record
+
+    def _capture(self, record: RequestRecord) -> None:
+        """Hand the record to the capture store; bodies go to disk only, after
+        redaction, and are dropped from memory."""
+        mode = self.spec.capture
+        if mode != "off" and self.store is not None:
+            entry = record_to_dict(record)
+            entry["agent"] = self.spec.name
+            entry["capture"] = mode
+            if mode == "full":
+                redacted = 0
+                for key in ("request_body", "response_body"):
+                    entry[key], count = redact(entry[key], self.spec.redact)
+                    redacted += count
+                entry["redacted"] = redacted
+            else:
+                entry["request_body"] = entry["response_body"] = None
+            self.store.put(self.spec.name, entry)
+        record.request_body = record.response_body = None
+
+    def deadline(self) -> dict[str, Any]:
+        """The timeouts a request of this agent runs under, and which binds."""
+        bridge = self.spec.request_timeout
+        adapter = (
+            target_timeout_for(bridge)
+            if self.spec.adapter == "pass-through"
+            else None
+        )
+        return {
+            "bridge_s": bridge,
+            "adapter_s": adapter,
+            "adapter_kind": self.spec.adapter or "external",
+            "binds": "adapter" if adapter is not None and adapter < bridge else "bridge",
+        }
 
     def stop_alone(self, reason: str, detail: str) -> None:
         """Mark the agent stopped for a reason of the supervisor's own."""
@@ -154,6 +201,7 @@ class AgentRuntime:
                 "restarts": self.adapter_restarts,
             },
             "key_env": self.spec.key_env,
+            "capture": self.spec.capture,
             "request_timeout": self.spec.request_timeout,
             "uptime_s": round(now - self.connected_since, 1)
             if self.connected_since
@@ -235,7 +283,13 @@ def log_entry(record: logging.LogRecord) -> dict[str, Any]:
 class Supervisor:
     def __init__(self, manifest: Manifest, *, socket_file: Path | None = None) -> None:
         self.manifest = manifest
-        self.agents = {spec.name: AgentRuntime(spec) for spec in manifest.agents}
+        self.store = CaptureStore(
+            capture_root(manifest.name),
+            {spec.name: spec.capture_ttl_hours for spec in manifest.agents},
+        )
+        self.agents = {
+            spec.name: AgentRuntime(spec, self.store) for spec in manifest.agents
+        }
         self.socket_file = socket_file or socket_path(manifest.name)
         self.logs: deque[dict[str, Any]] = deque(maxlen=LOG_ENTRIES)
         self.loop: asyncio.AbstractEventLoop | None = None
@@ -262,6 +316,7 @@ class Supervisor:
                 self.loop.add_signal_handler(sig, self.shutdown)
         try:
             await self._serve_control()
+            self.store.start()
             logger.info(
                 "supervising %d agents, control socket %s",
                 len(self.agents),
@@ -273,6 +328,7 @@ class Supervisor:
                 with contextlib.suppress(NotImplementedError, RuntimeError):
                     self.loop.remove_signal_handler(sig)
             await self._close_control()
+            await asyncio.to_thread(self.store.close)
             for queue in list(self._followers):
                 queue.put_nowait(None)
             root.removeHandler(handler)
@@ -319,6 +375,7 @@ class Supervisor:
                 on_event=agent.on_event,
                 name=spec.name,
                 insecure_relay=self.manifest.insecure_relay,
+                capture_bodies=spec.capture == "full",
             )
         except ValueError as exc:
             agent.log.error("%s", exc)
@@ -403,6 +460,10 @@ class Supervisor:
                 await _send(writer, self.snapshot())
             elif cmd == "logs":
                 await self._send_logs(request, writer)
+            elif cmd == "requests":
+                await _send(writer, self.requests(request))
+            elif cmd == "trace":
+                await _send(writer, await asyncio.to_thread(self.trace, request))
             elif cmd == "down":
                 await _send(writer, {"ok": True})
                 self.shutdown()
@@ -453,6 +514,81 @@ class Supervisor:
         for queue in self._followers:
             with contextlib.suppress(asyncio.QueueFull):
                 queue.put_nowait(entry)
+
+    def requests(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Recent requests, newest first: in flight, then finished."""
+        names = request.get("agents") or list(self.agents)
+        unknown = set(names) - set(self.agents)
+        if unknown:
+            return {"ok": False, "error": f"no agent {', '.join(sorted(unknown))}"}
+        errors_only = bool(request.get("errors"))
+        limit = request.get("limit", 50)
+        rows: list[dict[str, Any]] = []
+        for name in names:
+            agent = self.agents[name]
+            live = agent.client.in_flight if agent.client else []
+            for record in [*live, *agent.records]:
+                if errors_only and (record.ok or not record.done):
+                    continue
+                row = record_to_dict(record)
+                row["agent"] = name
+                rows.append(row)
+        rows.sort(key=lambda r: (r["status"] is not None, -r["started_at"]))
+        if isinstance(limit, int) and limit >= 0:
+            rows = rows[:limit]
+        return {"ok": True, "requests": rows}
+
+    def trace(self, request: dict[str, Any]) -> dict[str, Any]:
+        """One request by id or id prefix: its record, bodies if captured,
+        timeouts, and the log lines that mention it."""
+        prefix = str(request.get("id") or "")
+        if not prefix:
+            return {"ok": False, "error": "give a request id, or a prefix of one"}
+        matches: dict[str, dict[str, Any]] = {}
+        for name, agent in self.agents.items():
+            live = agent.client.in_flight if agent.client else []
+            for record in [*live, *agent.records]:
+                if record.request_id.startswith(prefix):
+                    row = record_to_dict(record)
+                    row["agent"] = name
+                    matches[record.request_id] = row
+        stored: dict[str, dict[str, Any]] = {}
+        for entry in self.store.find(prefix):  # newest first
+            stored.setdefault(entry["request_id"], entry)
+        for rid, entry in stored.items():
+            if rid not in matches:
+                matches[rid] = entry
+            elif entry.get("started_at") == matches[rid]["started_at"]:
+                # the same request: the store has its bodies, memory its
+                # latest state (acked...)
+                for key in ("request_body", "response_body", "redacted", "capture"):
+                    if key in entry:
+                        matches[rid][key] = entry[key]
+        if prefix in matches:
+            matches = {prefix: matches[prefix]}  # an exact id beats longer ones
+        if not matches:
+            return {"ok": False, "error": f"no request {prefix} in memory or in the capture store"}
+        if len(matches) > 1:
+            return {
+                "ok": False,
+                "error": f"{len(matches)} requests start with {prefix}: give more of the id",
+                "ids": sorted(matches),
+            }
+        (rid, row), = matches.items()
+        agent = self.agents.get(row.get("agent", ""))
+        row.setdefault("capture", agent.spec.capture if agent else "off")
+        short = rid[:8]
+        logs = [
+            e
+            for e in self.logs
+            if e["agent"] == row.get("agent") and (rid in e["message"] or short in e["message"])
+        ]
+        return {
+            "ok": True,
+            "record": row,
+            "deadline": agent.deadline() if agent else None,
+            "logs": logs[-50:],
+        }
 
     def snapshot(self) -> dict[str, Any]:
         now = time.time()

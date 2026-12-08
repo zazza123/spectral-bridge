@@ -39,6 +39,8 @@ def runtime_dir(monkeypatch):
     """A short private XDG_RUNTIME_DIR: Unix socket paths are limited to ~100 bytes."""
     path = tempfile.mkdtemp(prefix="sb-", dir="/tmp")
     monkeypatch.setenv("XDG_RUNTIME_DIR", path)
+    # the capture store goes there too, never into the real home
+    monkeypatch.setenv("XDG_STATE_HOME", path)
     yield Path(path)
     shutil.rmtree(path, ignore_errors=True)
 
@@ -303,3 +305,169 @@ async def test_up_explains_it_needs_unix_sockets_on_windows(monkeypatch, runtime
     )
     with pytest.raises(SupervisorError, match="Unix sockets"):
         await Supervisor(manifest).run()
+
+
+# ── Capture, requests and trace ───────────────────────────────────────────────
+
+
+def _failing_app():
+    """An adapter answering 500 with a traceback-ish message, with timing."""
+
+    async def app(scope, receive, send):
+        if scope["type"] != "http":
+            return
+        while (await receive()).get("more_body"):
+            pass
+        body = json.dumps({"error": {"message": "KeyError: 'slot'"}}).encode()
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 500,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"server-timing", b"tool;dur=3, model;dur=2"),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": body})
+
+    return app
+
+
+@pytest.fixture
+async def secret_relay_url(make_relay_server):
+    """A relay sending one request whose body holds a field to redact."""
+
+    async def relay(ws):
+        await ws.send(CONNECTED)
+        frame = json.loads(json.dumps(REQUEST))
+        frame["request_id"] = "0c92132f-1111-2222"
+        frame["payload"]["body"]["user_email"] = "a@b.c"
+        await ws.send(json.dumps(frame))
+        async for _ in ws:
+            pass
+
+    return await make_relay_server(relay)
+
+
+async def _run_one(manifest):
+    supervisor = Supervisor(manifest)
+    task = asyncio.create_task(supervisor.run())
+    await _until(lambda s: s["agents"][0]["requests_total"] == 1)
+    return supervisor, task
+
+
+async def test_full_capture_keeps_redacted_bodies_for_trace(
+    runtime_dir, secret_relay_url, make_asgi_server
+):
+    adapter = make_asgi_server(_failing_app())
+    manifest = _manifest(
+        secret_relay_url,
+        {"tool": {"key_env": "K1", "adapter_url": adapter, "capture": "full", "redact": ["user_email"]}},
+        {"K1": "good-1"},
+    )
+    supervisor, task = await _run_one(manifest)
+    # in memory, bodies are dropped once handed to the store
+    assert supervisor.agents["tool"].records[0].request_body is None
+
+    answer = None
+    for _ in range(50):  # the store writes on its own thread
+        answer = await asyncio.to_thread(
+            control.call, socket_path("test"), {"cmd": "trace", "id": "0c92"}
+        )
+        if answer["record"].get("request_body"):
+            break
+        await asyncio.sleep(0.05)
+    record = answer["record"]
+    assert record["request_id"] == "0c92132f-1111-2222"
+    assert (record["status"], record["error_origin"]) == (500, "adapter_http")
+    assert record["request_body"]["user_email"] == "[redacted]"
+    assert record["request_body"]["messages"][0]["content"] == "hi"
+    assert record["response_body"] == {"error": {"message": "KeyError: 'slot'"}}
+    assert record["redacted"] == 1 and record["server_timing"] == {"tool": 3.0, "model": 2.0}
+    assert answer["deadline"]["binds"] == "bridge"
+    assert any("0c92132f" in e["message"] for e in answer["logs"])
+
+    result = await asyncio.to_thread(
+        CliRunner().invoke, cli, ["trace", "0c92", "--name", "test"], env={"COLUMNS": "160"}
+    )
+    assert result.exit_code == 1  # the request failed
+    assert "adapter_http" in result.output and "the adapter answered with an error" in result.output
+    assert "[redacted]" in result.output and "1 field redacted" in result.output
+    assert "tool (Server-Timing)" in result.output
+
+    await _down(task)
+    files = list((runtime_dir / "spectral-bridge" / "test" / "captures" / "tool").glob("*.jsonl"))
+    assert len(files) == 1 and "a@b.c" not in files[0].read_text()
+
+
+async def test_metadata_capture_writes_no_bodies(runtime_dir, secret_relay_url, adapter_url):
+    manifest = _manifest(
+        secret_relay_url,
+        {"one": {"key_env": "K1", "adapter_url": adapter_url}},
+        {"K1": "good-1"},
+    )
+    _, task = await _run_one(manifest)
+    answer = await asyncio.to_thread(
+        control.call, socket_path("test"), {"cmd": "trace", "id": "0c92132f-1111-2222"}
+    )
+    assert answer["record"]["ok"] and answer["record"].get("request_body") is None
+    result = await asyncio.to_thread(
+        CliRunner().invoke, cli, ["trace", "--last", "--name", "test"], env={"COLUMNS": "160"}
+    )
+    assert result.exit_code == 0
+    assert "not captured (capture = metadata)" in result.output
+    await _down(task)
+    stored = (runtime_dir / "spectral-bridge" / "test" / "captures" / "one").glob("*.jsonl")
+    (path,) = list(stored)
+    line = json.loads(path.read_text())
+    assert line["request_body"] is None and line["status"] == 200
+
+
+async def test_capture_off_writes_nothing(runtime_dir, secret_relay_url, adapter_url):
+    manifest = _manifest(
+        secret_relay_url,
+        {"one": {"key_env": "K1", "adapter_url": adapter_url, "capture": "off"}},
+        {"K1": "good-1"},
+    )
+    _, task = await _run_one(manifest)
+    await _down(task)
+    assert not list((runtime_dir / "spectral-bridge" / "test" / "captures").glob("*/*.jsonl"))
+
+
+async def test_requests_lists_and_filters(runtime_dir, relay_url, adapter_url, make_asgi_server):
+    failing = make_asgi_server(_failing_app())
+    manifest = _manifest(
+        relay_url,
+        {
+            "good": {"key_env": "K1", "adapter_url": adapter_url},
+            "bad": {"key_env": "K2", "adapter_url": failing},
+        },
+        {"K1": "good-1", "K2": "good-2"},
+    )
+    task = asyncio.create_task(Supervisor(manifest).run())
+    await _until(lambda s: all(a["requests_total"] == 1 for a in s["agents"]))
+
+    every = await asyncio.to_thread(
+        control.call, socket_path("test"), {"cmd": "requests"}
+    )
+    assert sorted(r["agent"] for r in every["requests"]) == ["bad", "good"]
+    errors = await asyncio.to_thread(
+        control.call, socket_path("test"), {"cmd": "requests", "errors": True}
+    )
+    assert [r["agent"] for r in errors["requests"]] == ["bad"]
+
+    result = await asyncio.to_thread(
+        CliRunner().invoke, cli, ["requests", "--errors", "--name", "test"], env={"COLUMNS": "160"}
+    )
+    assert result.exit_code == 0 and "adapter_http" in result.output and "good" not in result.output
+
+    # both agents answered request "req-1": a prefix that matches two is ambiguous
+    result = await asyncio.to_thread(CliRunner().invoke, cli, ["trace", "nope", "--name", "test"])
+    assert result.exit_code == 1 and "no request nope" in result.output
+    await _down(task)
+
+
+def test_trace_needs_an_id_or_last(runtime_dir):
+    result = CliRunner().invoke(cli, ["trace", "--name", "test"])
+    assert result.exit_code == 2 and "--last" in result.output
