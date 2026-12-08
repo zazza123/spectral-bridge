@@ -30,7 +30,12 @@ from spectral_bridge.client import (
     ADAPTER_RESPONSES_PATH,
     REQUEST_ID_HEADER,
 )
-from spectral_bridge.events import error_message, parse_server_timing, usage_tokens
+from spectral_bridge.events import (
+    error_message,
+    origin_from_adapter_error,
+    parse_server_timing,
+    usage_tokens,
+)
 
 
 @click.command()
@@ -181,11 +186,18 @@ def _turn(
     return {"input": [user], "previous_response_id": previous_id}
 
 
-def _post(http: httpx.Client, url: str, body: dict[str, Any]) -> dict[str, Any]:
-    request_id = f"send-{secrets.token_hex(6)}"
+def _post(
+    http: httpx.Client,
+    url: str,
+    body: dict[str, Any],
+    *,
+    prefix: str = "send",
+    headers: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    request_id = f"{prefix}-{secrets.token_hex(6)}"
     t0 = time.monotonic()
     try:
-        resp = http.post(url, json=body, headers={REQUEST_ID_HEADER: request_id})
+        resp = http.post(url, json=body, headers={REQUEST_ID_HEADER: request_id, **(headers or {})})
     except httpx.TimeoutException:
         return _failure(request_id, t0, 504, "adapter_timeout", "no answer in time")
     except httpx.TransportError as exc:
@@ -208,6 +220,7 @@ def _post(http: httpx.Client, url: str, body: dict[str, Any]) -> dict[str, Any]:
         "output_tokens": tokens[1],
         "server_timing": parse_server_timing(resp.headers.get("server-timing")),
         "message": error_message(answer),
+        "origin": None if resp.status_code < 400 else origin_from_adapter_error(answer).value,
     }
 
 
