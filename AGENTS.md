@@ -34,6 +34,8 @@ src/spectral_bridge/     # Relay client SDK and CLI
     capture.py           # capture store: request records on disk, redaction
     debug.py             # requests, trace
     send.py              # send: call an adapter directly
+    visuals.py           # palette, Boo the ghost, title, sparklines (Rich only)
+    monitor/             # `monitor`: Textual app, from the [cli] extra
 adapters/                # Each adapter is self-contained (any language)
   pass-through/          # Proxy for local OpenAI-compatible endpoints
 PROTOCOL.md              # Relay protocol and adapter contract spec
@@ -42,5 +44,5 @@ PROTOCOL.md              # Relay protocol and adapter contract spec
 ## Conventions
 
 - **Logging:** short, lowercase, minimal punctuation — `connected to relay`, `adapter unavailable`, `reconnecting in 4s`
-- **Dependencies:** `src/spectral_bridge/` stays minimal. Heavy deps (Playwright, browser-use, etc.) belong in `adapters/` only. Exception: `rich` is an allowed core dep (used for CLI logging).
+- **Dependencies:** `src/spectral_bridge/` stays minimal. Heavy deps (Playwright, browser-use, etc.) belong in `adapters/` only. Exception: `rich` is an allowed core dep (used for CLI logging). Textual is optional (`[cli]` extra) and imported only by `monitor`.
 - **Adapters**: can be in any language and must be self-contained within the `adapters/` folder

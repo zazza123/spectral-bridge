@@ -122,6 +122,15 @@ spectral-bridge send rag-agent "hello" --then "and again?"
 
 `trace` shows where a request failed and what that means, which timeout bound it, a timeline (adapter time and the target's `Server-Timing`), tokens, the bodies when captured, and the log lines of the client and the adapter that carry its id. `send` calls an agent's adapter directly, bypassing the relay, to tell an adapter problem from a relay one; `--responses` uses the Responses API and chains turns with `previous_response_id`. Each request reaches the adapter with an `X-Spectral-Request-Id` header, so your own logs can carry the same id. `trace` and `send` exit with `1` when the request failed.
 
+### Watching a fleet live
+
+```bash
+pip install "spectral-bridge[cli]"   # adds Textual
+spectral-bridge monitor
+```
+
+`monitor` opens a live view of a running `up`: every agent with its traffic over the last 24 minutes, latency and errors, then every request, newest first, in flight ones against their deadline. `enter` on a request opens its trace, `e` shows only failures, `/` filters (`agent:rag status>=500 origin:adapter_timeout`), `space` pauses the table. `enter` on an agent opens its own screen: errors by origin, where the time goes (from `Server-Timing`), a latency spectrogram, and its log lines. It only reads the control socket, so it can be opened and closed at any time without touching the fleet. `?` lists the keys.
+
 ### From Python
 
 `RelayClient` can run inside your own process. Pass `on_event` to follow the connection and each request, without parsing log lines:
