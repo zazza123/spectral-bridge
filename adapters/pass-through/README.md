@@ -12,3 +12,5 @@ For full documentation see [spectral.principled.app/docs](https://spectral.princ
 | `TARGET_TIMEOUT` | `595` | Seconds to wait for the target. `spectral-bridge start` sets it a little under `--request-timeout` |
 
 A slow target is answered with `504` and `error.type` `target_timeout`; one that cannot be reached with `502` and `target_connect`.
+
+Log lines carry the first 8 characters of the `X-Spectral-Request-Id` header, so `spectral-bridge trace` can find them. A `Server-Timing` header from the target is passed back unchanged.

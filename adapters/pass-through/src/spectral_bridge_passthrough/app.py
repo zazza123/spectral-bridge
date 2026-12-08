@@ -128,6 +128,9 @@ async def health():
 async def _forward(path: str, body: BaseModel, request: Request) -> JSONResponse:
     url = f"{TARGET_URL}{path}"
     headers = _forward_headers(request)
+    # the relay request id, so these lines can be matched to `spectral-bridge trace`
+    rid = request.headers.get("x-spectral-request-id")
+    tag = f"[{rid[:8]}] " if rid else ""
     client: httpx.AsyncClient = request.app.state.http_client
 
     try:
@@ -135,7 +138,7 @@ async def _forward(path: str, body: BaseModel, request: Request) -> JSONResponse
             url, json=body.model_dump(exclude_unset=True), headers=headers
         )
     except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
-        log.warning("target unreachable: %s", exc)
+        log.warning("%starget unreachable: %s", tag, exc)
         return JSONResponse(
             status_code=502,
             content={
@@ -144,7 +147,7 @@ async def _forward(path: str, body: BaseModel, request: Request) -> JSONResponse
         )
     except httpx.TimeoutException as exc:
         timeout = getattr(request.app.state, "target_timeout", DEFAULT_TARGET_TIMEOUT)
-        log.warning("target timed out after %gs: %r", timeout, exc)
+        log.warning("%starget timed out after %gs: %r", tag, timeout, exc)
         return JSONResponse(
             status_code=504,
             content={
@@ -161,9 +164,14 @@ async def _forward(path: str, body: BaseModel, request: Request) -> JSONResponse
         content = {"error": {"message": resp.text}}
 
     if resp.status_code >= 400:
-        log.warning("target returned %s: %s", resp.status_code, _for_log(content))
+        log.warning(
+            "%starget returned %s: %s", tag, resp.status_code, _for_log(content)
+        )
 
-    return JSONResponse(status_code=resp.status_code, content=content)
+    # the target's own timing breakdown, if it gives one, reaches `trace`
+    timing = resp.headers.get("server-timing")
+    extra = {"server-timing": timing} if timing else None
+    return JSONResponse(status_code=resp.status_code, content=content, headers=extra)
 
 
 @app.post("/v1/chat/completions")

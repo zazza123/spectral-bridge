@@ -252,3 +252,21 @@ async def test_health_echoes_the_spawn_nonce(adapter_client, monkeypatch):
     monkeypatch.setattr(adapter_mod, "ADAPTER_NONCE", "abc123")
     response = await adapter_client.get("/health")
     assert response.json()["nonce"] == "abc123"
+
+
+async def test_log_lines_carry_the_relay_request_id(adapter_client, mock_target, caplog):
+    mock_target.post.side_effect = httpx.ConnectError("refused")
+    await adapter_client.post(
+        "/v1/chat/completions",
+        json={"messages": []},
+        headers={"X-Spectral-Request-Id": "0c92132f-aaaa-bbbb"},
+    )
+    assert "[0c92132f] target unreachable" in caplog.text
+
+
+async def test_target_server_timing_is_passed_on(adapter_client, mock_target):
+    mock_target.post.return_value = httpx.Response(
+        200, json={"choices": []}, headers={"server-timing": "model;dur=410"}
+    )
+    response = await adapter_client.post("/v1/chat/completions", json={"messages": []})
+    assert response.headers["server-timing"] == "model;dur=410"
