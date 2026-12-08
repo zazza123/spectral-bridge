@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import errno
 import logging
 import os
@@ -12,7 +13,8 @@ import subprocess
 import sys
 import threading
 import time
-from typing import IO
+from collections import deque
+from typing import IO, Callable
 
 import httpx
 
@@ -28,6 +30,12 @@ ADAPTERS = {
 }
 
 adapter_logger = logging.getLogger("spectral_bridge.adapter")
+
+# a crashed adapter is restarted after these delays (seconds); more than
+# ADAPTER_MAX_RESTARTS exits within ADAPTER_RESTART_WINDOW and it is given up
+ADAPTER_RESTART_BACKOFF = [1, 2, 4, 8, 15]
+ADAPTER_MAX_RESTARTS = 5
+ADAPTER_RESTART_WINDOW = 60.0
 
 # uvicorn's default log format: "WARNING:  message"
 _UVICORN_LEVEL_PREFIX = re.compile(r"^(DEBUG|INFO|WARNING|ERROR|CRITICAL):\s+")
@@ -81,6 +89,7 @@ class SpawnedAdapter:
         port: int,
         *,
         request_timeout: float | None = None,
+        name: str | None = None,
     ) -> None:
         if adapter not in ADAPTERS:
             raise AdapterError(f"unknown adapter {adapter!r}")
@@ -91,6 +100,8 @@ class SpawnedAdapter:
         self.request_timeout = request_timeout
         self.proc: subprocess.Popen | None = None
         self._nonce = ""
+        # several adapters in one process log apart: spectral_bridge.adapter.<name>
+        self.log = adapter_logger.getChild(name) if name else adapter_logger
 
     @property
     def url(self) -> str:
@@ -135,7 +146,9 @@ class SpawnedAdapter:
         # the pipe must be drained for the adapter's whole life: once full
         # (~64 KiB) the adapter blocks on its next log write
         threading.Thread(
-            target=_relog_adapter_output, args=(self.proc.stdout,), daemon=True
+            target=_relog_adapter_output,
+            args=(self.proc.stdout, self.log),
+            daemon=True,
         ).start()
 
     def wait_ready(self, timeout: float = 10.0) -> None:
@@ -194,7 +207,9 @@ def _nonce_of(response: httpx.Response) -> str | None:
     return nonce if isinstance(nonce, str) else None
 
 
-def _relog_adapter_output(stream: IO[str]) -> None:
+def _relog_adapter_output(
+    stream: IO[str], log: logging.Logger = adapter_logger
+) -> None:
     """Re-log each line the adapter prints, under the adapter's logger."""
     # unprefixed lines (e.g. traceback frames) keep the previous line's level
     level = logging.WARNING
@@ -206,4 +221,48 @@ def _relog_adapter_output(stream: IO[str]) -> None:
         if match:
             level = getattr(logging, match[1])
             line = line[match.end() :]
-        adapter_logger.log(level, "%s", line)
+        log.log(level, "%s", line)
+
+
+async def watch_adapter(
+    adapter: SpawnedAdapter,
+    give_up: Callable[[str], None],
+    log: logging.Logger,
+    on_restart: Callable[[], None] | None = None,
+) -> None:
+    """Restart the adapter whenever it exits, with backoff.
+
+    Requests that arrive meanwhile fail fast with 503 adapter unavailable, as
+    they would without supervision, but the adapter comes back. An adapter
+    that keeps exiting is given up: ``give_up`` is called with the reason.
+    """
+    exits: deque[float] = deque()
+    while True:
+        await asyncio.sleep(0.5)
+        code = adapter.exit_code()
+        if code is None:
+            continue
+        now = time.monotonic()
+        exits.append(now)
+        while exits and now - exits[0] > ADAPTER_RESTART_WINDOW:
+            exits.popleft()
+        if len(exits) > ADAPTER_MAX_RESTARTS:
+            log.error("adapter keeps exiting, stopping")
+            give_up(
+                f"the adapter exited {len(exits)} times in "
+                f"{ADAPTER_RESTART_WINDOW:g}s: see its logs"
+            )
+            return
+        delay = ADAPTER_RESTART_BACKOFF[
+            min(len(exits) - 1, len(ADAPTER_RESTART_BACKOFF) - 1)
+        ]
+        log.error("adapter exited with code %s, restarting in %ds", code, delay)
+        await asyncio.sleep(delay)
+        try:
+            await asyncio.to_thread(adapter.restart)
+        except AdapterError as exc:
+            log.error("adapter restart failed: %s", exc)
+            continue
+        log.info("adapter restarted")
+        if on_restart is not None:
+            on_restart()

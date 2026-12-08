@@ -6,6 +6,9 @@ Commands:
   start        — spawn a built-in adapter, connect the relay client, and
                  restart the adapter if it exits
   start-relay  — connect the relay client to an already-running adapter
+  up           — run every agent of a bridge.toml under one supervisor
+  ps, logs     — show a running supervisor's agents and logs
+  down         — drain and stop a running supervisor
 """
 
 from __future__ import annotations
@@ -14,8 +17,6 @@ import asyncio
 import logging
 import os
 import signal
-import time
-from collections import deque
 
 import click
 from rich.logging import RichHandler
@@ -27,6 +28,7 @@ from spectral_bridge.cli.adapters import (
     AdapterError,
     SpawnedAdapter,
     adapter_logger,
+    watch_adapter,
 )
 from spectral_bridge.cli.defaults import SPECTRAL_RELAY_URL
 from spectral_bridge.client import (
@@ -38,12 +40,6 @@ from spectral_bridge.client import (
 from spectral_bridge.events import CloseReason
 
 logger = logging.getLogger("spectral_bridge.cli")
-
-# a crashed adapter is restarted after these delays (seconds); more than
-# ADAPTER_MAX_RESTARTS exits within ADAPTER_RESTART_WINDOW stop the bridge
-ADAPTER_RESTART_BACKOFF = [1, 2, 4, 8, 15]
-ADAPTER_MAX_RESTARTS = 5
-ADAPTER_RESTART_WINDOW = 60.0
 
 # what to do about each way run() can end on its own, other than a shutdown
 _CLOSE_HINTS = {
@@ -58,12 +54,18 @@ class _SourceRichHandler(RichHandler):
     """Prefix each log line with where it comes from, docker-compose style."""
 
     def render_message(self, record: logging.LogRecord, message: str) -> Text:
-        if record.name == adapter_logger.name:
+        # spectral_bridge.adapter[.<agent>] / spectral_bridge.client[.<agent>]
+        parts = record.name.split(".")
+        agent = parts[2] if len(parts) > 2 else None
+        if record.name.startswith(adapter_logger.name):
             source, style = "adapter", "magenta"
         else:
             source, style = "bridge", "cyan"
+        if agent is not None and parts[1] in ("adapter", "client"):
+            source = f"{agent} {source}"
+        width = 24 if agent is not None else 7
         return Text.assemble(
-            (f"{source:<7} | ", style), super().render_message(record, message)
+            (f"{source:<{width}} | ", style), super().render_message(record, message)
         )
 
 
@@ -106,42 +108,13 @@ async def _run_until_stopped(
 async def _supervise_adapter(
     adapter: SpawnedAdapter, client: RelayClient, gave_up: list[str]
 ) -> None:
-    """Restart the adapter whenever it exits, with backoff.
+    """Restart the adapter whenever it exits; stop the bridge if it keeps exiting."""
 
-    Requests that arrive meanwhile fail fast with 503 adapter unavailable,
-    as they would without supervision, but the adapter comes back. An adapter
-    that keeps exiting stops the bridge rather than looping for ever.
-    """
-    exits: deque[float] = deque()
-    while True:
-        await asyncio.sleep(0.5)
-        code = adapter.exit_code()
-        if code is None:
-            continue
-        now = time.monotonic()
-        exits.append(now)
-        while exits and now - exits[0] > ADAPTER_RESTART_WINDOW:
-            exits.popleft()
-        if len(exits) > ADAPTER_MAX_RESTARTS:
-            reason = (
-                f"the adapter exited {len(exits)} times in "
-                f"{ADAPTER_RESTART_WINDOW:g}s: see its logs above"
-            )
-            logger.error("adapter keeps exiting, stopping")
-            gave_up.append(reason)
-            client.shutdown()
-            return
-        delay = ADAPTER_RESTART_BACKOFF[
-            min(len(exits) - 1, len(ADAPTER_RESTART_BACKOFF) - 1)
-        ]
-        logger.error("adapter exited with code %s, restarting in %ds", code, delay)
-        await asyncio.sleep(delay)
-        try:
-            await asyncio.to_thread(adapter.restart)
-        except AdapterError as exc:
-            logger.error("adapter restart failed: %s", exc)
-            continue
-        logger.info("adapter restarted")
+    def give_up(reason: str) -> None:
+        gave_up.append(reason)
+        client.shutdown()
+
+    await watch_adapter(adapter, give_up, logger)
 
 
 def _exit_if_stopped_on_its_own(reason: str | None) -> None:
@@ -347,6 +320,16 @@ def start(
     finally:
         spawned.stop()
     _exit_if_stopped_on_its_own(reason)
+
+
+def _add_fleet_commands() -> None:
+    from spectral_bridge.cli.fleet import down, logs, ps, up
+
+    for command in (up, ps, logs, down):
+        cli.add_command(command)
+
+
+_add_fleet_commands()
 
 
 if __name__ == "__main__":
