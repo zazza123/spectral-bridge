@@ -111,9 +111,7 @@ def test_start_defaults_to_spectral_relay(monkeypatch):
     monkeypatch.delenv("SPECTRAL_BRIDGE_RELAY_URL", raising=False)
     with patch("spectral_bridge.cli.main.RelayClient") as fake_client, patch(
         "spectral_bridge.cli.main.asyncio.run", side_effect=_close
-    ), patch("spectral_bridge.cli.main._spawn_adapter") as fake_spawn, patch(
-        "spectral_bridge.cli.main._wait_for_adapter"
-    ):
+    ), patch("spectral_bridge.cli.main.SpawnedAdapter") as fake_spawn:
         result = CliRunner().invoke(
             cli,
             ["start", "--adapter", "pass-through", "--target", "http://localhost:9999"],
@@ -130,9 +128,7 @@ def test_start_env_var_overrides_default(monkeypatch):
     )
     with patch("spectral_bridge.cli.main.RelayClient") as fake_client, patch(
         "spectral_bridge.cli.main.asyncio.run", side_effect=_close
-    ), patch("spectral_bridge.cli.main._spawn_adapter"), patch(
-        "spectral_bridge.cli.main._wait_for_adapter"
-    ):
+    ), patch("spectral_bridge.cli.main.SpawnedAdapter"):
         result = CliRunner().invoke(
             cli,
             ["start", "--adapter", "pass-through", "--target", "http://localhost:9999"],
@@ -148,9 +144,7 @@ def test_start_flag_overrides_env_var(monkeypatch):
     )
     with patch("spectral_bridge.cli.main.RelayClient") as fake_client, patch(
         "spectral_bridge.cli.main.asyncio.run", side_effect=_close
-    ), patch("spectral_bridge.cli.main._spawn_adapter"), patch(
-        "spectral_bridge.cli.main._wait_for_adapter"
-    ):
+    ), patch("spectral_bridge.cli.main.SpawnedAdapter"):
         result = CliRunner().invoke(
             cli,
             [
