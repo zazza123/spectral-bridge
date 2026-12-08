@@ -26,6 +26,10 @@ class Source(Protocol):
 
     def trace(self, request_id: str) -> dict[str, Any]: ...
 
+    def agent_command(self, cmd: str, agent: str) -> dict[str, Any]: ...
+
+    def replay(self, request_id: str) -> dict[str, Any]: ...
+
     def follow_logs(
         self, on_entry: Callable[[dict[str, Any]], None], stop: threading.Event
     ) -> None: ...
@@ -61,6 +65,31 @@ class SocketSource:
 
     def trace(self, request_id: str) -> dict[str, Any]:
         return self._call({"cmd": "trace", "id": request_id})
+
+    def agent_command(self, cmd: str, agent: str) -> dict[str, Any]:
+        """``drain`` or ``restart`` one agent."""
+        return self._call({"cmd": cmd, "agent": agent})
+
+    def replay(self, request_id: str) -> dict[str, Any]:
+        """Replay one request (after its conversation prefix) to its agent's
+        adapter; the run is saved, as ``spectral-bridge replay`` does."""
+        import io
+
+        import click
+        from rich.console import Console
+
+        from spectral_bridge.cli.replay import _replay, save_run
+
+        snapshot = self.snapshot()
+        fleet = snapshot["fleet"]["name"]
+        by_name = {a["name"]: a for a in snapshot["agents"]}
+        try:
+            run = _replay(fleet, [self.trace(request_id)], by_name, None, None, None,
+                          Console(file=io.StringIO()))
+        except click.ClickException as exc:
+            raise SourceError(exc.message) from exc
+        save_run(fleet, run)
+        return run
 
     def follow_logs(
         self, on_entry: Callable[[dict[str, Any]], None], stop: threading.Event

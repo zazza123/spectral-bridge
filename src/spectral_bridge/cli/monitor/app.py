@@ -347,6 +347,7 @@ class RequestsScreen(Screen):
         Binding("slash", "filter", "filter"),
         Binding("space", "pause", "pause"),
         Binding("b", "body", "trace + body"),
+        Binding("R", "replay", "replay"),
         Binding("question_mark", "help", "keys"),
         Binding("q", "app.quit", "quit"),
     ]
@@ -402,6 +403,32 @@ class RequestsScreen(Screen):
 
     def action_help(self) -> None:
         self.app.push_screen(HelpScreen())
+
+    def action_replay(self) -> None:
+        row = self.requests_table().selected()
+        if row is None:
+            return
+        if row["status"] is None:
+            self.notify("still in flight: replay it once it has an answer", severity="warning")
+            return
+        self.app.push_screen(ReplayScreen(row["request_id"]))
+
+    def agent_for_command(self) -> str | None:
+        """The agent r and d act on."""
+        return None
+
+    def action_restart(self) -> None:
+        self._confirm("restart")
+
+    def action_drain(self) -> None:
+        self._confirm("drain")
+
+    def _confirm(self, cmd: str) -> None:
+        name = self.agent_for_command()
+        if name is None:
+            return
+        agent = next((a for a in (self.app.snapshot or {}).get("agents", []) if a["name"] == name), None)
+        self.app.push_screen(ConfirmAgentCommand(cmd, name, agent))
 
 
 # ── overview ──────────────────────────────────────────────────────────────────
@@ -563,6 +590,14 @@ class AgentsTable(DataTable):
 
 
 class Overview(RequestsScreen):
+    BINDINGS = [
+        Binding("r", "restart", "restart agent"),
+        Binding("d", "drain", "drain agent"),
+    ]
+
+    def agent_for_command(self) -> str | None:
+        return self.query_one(AgentsTable).selected()
+
     def compose(self) -> ComposeResult:
         yield Banner(id="banner")
         yield Tiles(id="tiles")
@@ -576,9 +611,9 @@ class Overview(RequestsScreen):
     def on_mount(self) -> None:
         agents = self.query_one(AgentsTable)
         agents.border_title = "agents"
-        agents.border_subtitle = "enter opens an agent"
+        agents.border_subtitle = "enter opens an agent · r restart · d drain"
         self.query_one("#requests-box").border_subtitle = (
-            "enter trace · b trace with bodies · e errors · / filter · space pause"
+            "enter trace · b bodies · R replay · e errors · / filter · space pause"
         )
         self.query_one(FilterInput).display = False
         self.requests_table().focus()
@@ -744,9 +779,13 @@ class Spectro(Static):
 class AgentScreen(RequestsScreen):
     BINDINGS = [
         Binding("escape", "app.pop_screen", "back"),
-        *RequestsScreen.BINDINGS,
+        Binding("r", "restart", "restart"),
+        Binding("d", "drain", "drain"),
     ]
     limit = 2000
+
+    def agent_for_command(self) -> str | None:
+        return self.agent_name
 
     def __init__(self, name: str) -> None:
         super().__init__()
@@ -770,7 +809,7 @@ class AgentScreen(RequestsScreen):
 
     def on_mount(self) -> None:
         self.query_one("#inflight").border_title = "in flight"
-        self.query_one("#agent-requests").border_subtitle = "enter trace · b bodies · e errors · / filter"
+        self.query_one("#agent-requests").border_subtitle = "enter trace · b bodies · R replay · e errors · / filter"
         self.query_one("#agent-log").border_title = "logs"
         self.query_one(FilterInput).display = False
         log = self.query_one(RichLog)
@@ -853,6 +892,95 @@ class TraceScreen(Screen):
         self.load()
 
 
+class ReplayScreen(ModalScreen):
+    """Replays one request to its adapter and shows how the answer compares."""
+
+    BINDINGS = [Binding("escape", "app.pop_screen", "close"), Binding("enter", "app.pop_screen", "close")]
+
+    def __init__(self, request_id: str) -> None:
+        super().__init__()
+        self.request_id = request_id
+
+    def compose(self) -> ComposeResult:
+        yield Static(Text(f"replaying {self.request_id[:12]} to its adapter…", style=MUTED), id="modal")
+
+    def on_mount(self) -> None:
+        self.run_replay()
+
+    @work(thread=True, exclusive=True, group="replay")
+    def run_replay(self) -> None:
+        try:
+            result: dict[str, Any] | str = self.app.source.replay(self.request_id)
+        except SourceError as exc:
+            result = str(exc)
+        self.app.call_from_thread(self._show, result)
+
+    def _show(self, run: dict[str, Any] | str) -> None:
+        from spectral_bridge.cli.replay import outcome
+
+        text = Text("replay", style=f"bold {BRIGHT}")
+        if isinstance(run, str):
+            text.append(f"\n\n{run}", style=RED)
+            self.query_one("#modal", Static).update(text)
+            return
+        text.append(f"  {run['id']} → {run['target']['agent'] or run['target']['url']}", style=MUTED)
+        text.append("  (X-Spectral-Replay: 1, never through the relay)\n", style=DIM)
+        marks = {"fixed": ("✓", ACCENT, "fixed"), "ok": ("✓", ACCENT, "still ok"),
+                 "still": ("✗", RED, "still failing"), "different": ("≠", AMBER, "a different error"),
+                 "broke": ("✗", RED, "was ok, now fails"), "skipped": ("·", DIM, "skipped")}
+        for item in run["items"]:
+            mark, color, label = marks[outcome(item)]
+            record, result = item["original"], item["replay"]
+            text.append(f"\n{mark} ", style=f"bold {color}")
+            text.append(f"{record['request_id'][:12]:<12} ", style=ICE)
+            if item["prefix"]:
+                text.append("earlier turn ", style=DIM)
+            if result is None:
+                text.append(item["skipped"], style=DIM)
+                continue
+            text.append(f"{label}: {result['status']} {result.get('origin') or ''}".rstrip(), style=color)
+            text.append(f"  {_ms(result['ms'])}", style=MUTED)
+            text.append(f"   was {record.get('status')} {record.get('error_origin') or ''}".rstrip(), style=DIM)
+            if result.get("message") and not result["ok"]:
+                text.append(f"\n    {result['message']}", style=RED)
+        for note in run["notes"]:
+            text.append(f"\n! {note}", style=AMBER)
+        text.append(f"\n\ncompare: spectral-bridge diff {run['id']}", style=ICE)
+        text.append("   enter or esc closes", style=DIM)
+        self.query_one("#modal", Static).update(text)
+
+
+class ConfirmAgentCommand(ModalScreen):
+    """Asks before draining or restarting an agent: both cut its connection."""
+
+    BINDINGS = [
+        Binding("y", "confirm", "yes"),
+        Binding("n", "app.pop_screen", "no"),
+        Binding("escape", "app.pop_screen", "no"),
+    ]
+
+    def __init__(self, cmd: str, name: str, agent: dict[str, Any] | None) -> None:
+        super().__init__()
+        self.cmd, self.agent_name, self.agent = cmd, name, agent
+
+    def compose(self) -> ComposeResult:
+        in_flight = (self.agent or {}).get("in_flight", 0)
+        text = Text(f"{self.cmd} {self.agent_name}?\n\n", style=f"bold {BRIGHT}")
+        if self.cmd == "drain":
+            text.append("It finishes what is in flight, then disconnects; the relay sees it offline\n"
+                        "until you restart it. The other agents keep running.\n", style=INK)
+        else:
+            text.append("It finishes what is in flight, its adapter restarts if spawned, then it\n"
+                        "reconnects. Also starts an agent that was drained or stopped.\n", style=INK)
+        text.append(f"\n{in_flight} request(s) in flight now.\n", style=AMBER if in_flight else MUTED)
+        text.append("\ny yes · n no", style=DIM)
+        yield Static(text, id="modal")
+
+    def action_confirm(self) -> None:
+        self.app.pop_screen()
+        self.app.run_agent_command(self.cmd, self.agent_name)
+
+
 HELP = [
     ("everywhere", [("q", "quit"), ("?", "these keys"), ("esc", "back")]),
     ("requests", [
@@ -861,8 +989,14 @@ HELP = [
         ("e", "only failed requests"),
         ("/", "filter: agent:NAME status>=400 origin:ORIGIN path:responses ID"),
         ("space", "pause the table to read it"),
+        ("R", "replay it to the adapter (needs capture = \"full\")"),
     ]),
-    ("overview", [("tab", "move between agents and requests"), ("enter on an agent", "its own screen")]),
+    ("agents", [
+        ("tab", "move between agents and requests"),
+        ("enter on an agent", "its own screen"),
+        ("r", "restart the agent (asks first)"),
+        ("d", "drain the agent: finish, then disconnect (asks first)"),
+    ]),
     ("trace", [("b", "all of the bodies"), ("r", "ask again")]),
 ]
 
@@ -907,7 +1041,7 @@ DataTable > .datatable--header { background: $surface; }
 #agent-requests { width: 2fr; margin-right: 1; }
 #agent-log { width: 1fr; margin: 1 2 0 0; border: round $panel-lighten-1; background: $surface; border-title-color: $text; scrollbar-size: 1 1; }
 #trace-box { margin: 1 2; padding: 1 2; border: round $panel-lighten-1; background: $surface; border-title-color: $text; border-subtitle-color: $text-muted; }
-HelpScreen { align: center middle; background: $background 60%; }
+HelpScreen, ReplayScreen, ConfirmAgentCommand { align: center middle; background: $background 60%; }
 #modal { width: auto; max-width: 100; height: auto; padding: 1 3; border: round $accent; background: $surface; }
 """
 
@@ -959,6 +1093,16 @@ class MonitorApp(App):
         screen = self.screen
         if isinstance(screen, RequestsScreen) and screen.is_mounted:
             screen.show_data(snapshot, rows)
+
+    @work(thread=True, group="agent-command")
+    def run_agent_command(self, cmd: str, name: str) -> None:
+        try:
+            answer = self.source.agent_command(cmd, name)
+            message, severity = f"{name}: {cmd} asked, {answer.get('in_flight', 0)} in flight", "information"
+        except SourceError as exc:
+            message, severity = str(exc), "error"
+        self.call_from_thread(self.notify, message, title=cmd, severity=severity)
+        self.call_from_thread(self.refresh_now)
 
     def _follow_logs(self) -> None:
         while not self._stop.is_set():

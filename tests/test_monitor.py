@@ -10,6 +10,8 @@ from rich.console import Console
 from spectral_bridge.cli.main import cli
 from spectral_bridge.cli.monitor.app import (
     AgentScreen,
+    ConfirmAgentCommand,
+    ReplayScreen,
     AgentsTable,
     Banner,
     HelpScreen,
@@ -95,6 +97,7 @@ class FakeSource:
         self.gone = False
         self.traced: list[str] = []
         self.asked: list[tuple] = []
+        self.commands: list[tuple] = []
         self.logs = [
             {"ts": NOW, "agent": "alpha", "source": "bridge", "level": "WARNING", "message": "adapter returned 504"},
             {"ts": NOW, "agent": "beta", "source": "bridge", "level": "INFO", "message": "beta line"},
@@ -120,6 +123,26 @@ class FakeSource:
         row = next(r for r in ROWS if r["request_id"] == request_id)
         body = {"messages": [{"role": "user", "content": f"line {i}"} for i in range(20)]}
         return {"ok": True, "record": dict(row, request_body=body, capture="full"), "deadline": None, "logs": []}
+
+    def agent_command(self, cmd, agent):
+        self.commands.append((cmd, agent))
+        if agent == "gamma" and cmd == "drain":
+            raise SourceError("gamma is not running")
+        return {"ok": True, "in_flight": 1}
+
+    def replay(self, request_id):
+        row = next(r for r in ROWS if r["request_id"] == request_id)
+        return {
+            "id": "rpl_test",
+            "target": {"agent": row["agent"], "url": "http://x"},
+            "notes": [],
+            "items": [{
+                "original": row,
+                "prefix": False,
+                "skipped": None,
+                "replay": {"status": 200, "ok": True, "origin": None, "ms": 12.0, "message": None},
+            }],
+        }
 
     def follow_logs(self, on_entry, stop):
         for entry in self.logs:
@@ -241,6 +264,45 @@ async def test_help_opens_and_closes():
         assert isinstance(app.screen, HelpScreen)
         await pilot.press("escape")
         assert isinstance(app.screen, Overview)
+
+
+async def test_capital_r_replays_the_request_and_shows_it_fixed():
+    app = MonitorApp(FakeSource(), interval=60, follow_logs=False)
+    async with app.run_test(size=(190, 50)) as pilot:
+        await _settle(pilot)
+        app.screen.query_one(RequestsTable).move_cursor(row=2)  # the 504
+        await pilot.press("R")
+        await _settle(pilot)
+        assert isinstance(app.screen, ReplayScreen)
+        text = _plain(app.screen.query_one("#modal"))
+        assert "fixed: 200" in text and "was 504 target_timeout" in text and "diff rpl_test" in text
+        await pilot.press("escape")
+        app.screen.query_one(RequestsTable).move_cursor(row=0)  # in flight
+        await pilot.press("R")
+        assert isinstance(app.screen, Overview)  # refused, with a notice
+
+
+async def test_restart_and_drain_ask_first():
+    source = FakeSource()
+    app = MonitorApp(source, interval=60, follow_logs=False)
+    async with app.run_test(size=(190, 50)) as pilot:
+        await _settle(pilot)
+        await pilot.press("r")
+        assert isinstance(app.screen, ConfirmAgentCommand)
+        await pilot.press("n")
+        assert source.commands == []
+        await pilot.press("r", "y")
+        await _settle(pilot)
+        assert source.commands == [("restart", "alpha")]
+        app.screen.query_one(AgentsTable).move_cursor(row=2)
+        await pilot.press("d", "y")
+        await _settle(pilot)
+        assert source.commands[-1] == ("drain", "gamma")  # refused: shown as a notice
+        app.push_screen(AgentScreen("beta"))
+        await _settle(pilot)
+        await pilot.press("d", "y")
+        await _settle(pilot)
+        assert source.commands[-1] == ("drain", "beta")
 
 
 # ── helpers ───────────────────────────────────────────────────────────────────
