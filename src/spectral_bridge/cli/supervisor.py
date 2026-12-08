@@ -10,6 +10,12 @@ newline-delimited JSON: one request line, then one or more answer lines.
 - ``{"cmd": "snapshot"}`` → one line: the fleet and every agent;
 - ``{"cmd": "logs", "agents": [...], "lines": 100, "follow": false}`` →
   one line per log entry, then, when following, each new one;
+- ``{"cmd": "requests", ...}`` and ``{"cmd": "trace", "id": ...}``: recent
+  requests, and everything about one (see ``debug``);
+- ``{"cmd": "drain", "agent": NAME}`` → the agent finishes what is in flight,
+  then disconnects; the others keep running;
+- ``{"cmd": "restart", "agent": NAME}`` → drain, restart its adapter if
+  spawned, reconnect (also starts a drained or stopped agent);
 - ``{"cmd": "down"}`` → ``{"ok": true}``, then a graceful shutdown.
 
 Nothing listens on the network: file permissions are the authentication.
@@ -113,6 +119,10 @@ class AgentRuntime:
         self.records: deque[RequestRecord] = deque(maxlen=RECORDS_PER_AGENT)
         self.last_error: RequestRecord | None = None
         self.log = logging.getLogger("spectral_bridge.client").getChild(spec.name)
+        self.task: asyncio.Task | None = None
+        #: drained on request (``drain``): the supervisor waits for a restart
+        self.drained = False
+        self.restart_requested = False
 
     @property
     def adapter_url(self) -> str:
@@ -176,6 +186,10 @@ class AgentRuntime:
             "adapter_kind": self.spec.adapter or "external",
             "binds": "adapter" if adapter is not None and adapter < bridge else "bridge",
         }
+
+    @property
+    def running(self) -> bool:
+        return self.task is not None and not self.task.done()
 
     def stop_alone(self, reason: str, detail: str) -> None:
         """Mark the agent stopped for a reason of the supervisor's own."""
@@ -304,6 +318,8 @@ class Supervisor:
         self.started_at = time.time()
         self._followers: set[asyncio.Queue] = set()
         self._stopping = False
+        # set when an agent's task ends, is started, or on shutdown
+        self._changed = asyncio.Event()
         self._server: asyncio.AbstractServer | None = None
 
     # ── running ──────────────────────────────────────────────────────────────
@@ -330,7 +346,9 @@ class Supervisor:
                 len(self.agents),
                 self.socket_file,
             )
-            await asyncio.gather(*(self._run_agent(a) for a in self.agents.values()))
+            for agent in self.agents.values():
+                self._start(agent)
+            await self._wait_for_agents()
         finally:
             for sig in (signal.SIGTERM, signal.SIGINT):
                 with contextlib.suppress(NotImplementedError, RuntimeError):
@@ -347,9 +365,71 @@ class Supervisor:
         if not self._stopping:
             logger.info("shutting down %d agents", len(self.agents))
         self._stopping = True
+        self._changed.set()
         for agent in self.agents.values():
             if agent.client is not None and agent.client.state != State.CLOSED:
                 agent.client.shutdown()
+
+    def _start(self, agent: AgentRuntime) -> None:
+        agent.drained = agent.restart_requested = False
+        agent.task = asyncio.create_task(self._agent_loop(agent), name=f"agent-{agent.spec.name}")
+        agent.task.add_done_callback(lambda _: self._changed.set())
+
+    async def _wait_for_agents(self) -> None:
+        """Until every agent has ended, and none was drained on request (a
+        drained agent waits for ``restart``, so the supervisor stays up)."""
+        while True:
+            self._changed.clear()
+            running = [a.task for a in self.agents.values() if a.running]
+            if not running:
+                held = any(a.drained for a in self.agents.values())
+                if self._stopping or not held:
+                    return
+            await self._changed.wait()
+
+    async def _agent_loop(self, agent: AgentRuntime) -> None:
+        """Run the agent; again each time a restart is asked for."""
+        while True:
+            agent.state, agent.close_reason, agent.detail = STARTING, None, None
+            agent.client = None
+            await self._run_agent(agent)
+            if agent.drained and not self._stopping:
+                agent.detail = f"drained on request: `spectral-bridge restart {agent.spec.name}` reconnects it"
+            if not agent.restart_requested or self._stopping:
+                return
+            agent.restart_requested = False
+            agent.log.info("restarting")
+
+    def drain(self, name: str) -> dict[str, Any]:
+        agent = self.agents.get(name)
+        if agent is None:
+            return {"ok": False, "error": f"no agent {name}"}
+        if not agent.running or agent.client is None or agent.client.state == State.CLOSED:
+            return {"ok": False, "error": f"{name} is not running"}
+        agent.drained = True
+        agent.restart_requested = False
+        agent.log.info("draining on request, %d in flight", len(agent.client.in_flight))
+        agent.client.shutdown()
+        return {"ok": True, "in_flight": len(agent.client.in_flight)}
+
+    def restart(self, name: str) -> dict[str, Any]:
+        agent = self.agents.get(name)
+        if agent is None:
+            return {"ok": False, "error": f"no agent {name}"}
+        if self._stopping:
+            return {"ok": False, "error": "the supervisor is shutting down"}
+        if not agent.running:
+            agent.log.info("starting on request")
+            self._start(agent)
+            return {"ok": True, "in_flight": 0}
+        if agent.client is None or agent.state == STARTING:
+            return {"ok": False, "error": f"{name} is still starting: try again in a moment"}
+        in_flight = len(agent.client.in_flight)
+        agent.drained, agent.restart_requested = False, True
+        agent.log.info("restart asked for, draining %d in flight", in_flight)
+        if agent.client.state != State.CLOSED:
+            agent.client.shutdown()
+        return {"ok": True, "in_flight": in_flight}
 
     @property
     def stopped_on_their_own(self) -> list[AgentRuntime]:
@@ -472,6 +552,9 @@ class Supervisor:
                 await _send(writer, self.requests(request))
             elif cmd == "trace":
                 await _send(writer, await asyncio.to_thread(self.trace, request))
+            elif cmd in ("drain", "restart"):
+                name = str(request.get("agent") or "")
+                await _send(writer, self.drain(name) if cmd == "drain" else self.restart(name))
             elif cmd == "down":
                 await _send(writer, {"ok": True})
                 self.shutdown()
@@ -585,18 +668,57 @@ class Supervisor:
         (rid, row), = matches.items()
         agent = self.agents.get(row.get("agent", ""))
         row.setdefault("capture", agent.spec.capture if agent else "off")
+        # the adapter tags its lines with the first 8 characters of the id:
+        # trust that tag only when no other request of the agent shares them
         short = rid[:8]
+        known = [r.request_id for r in agent.records] if agent else []
+        if agent and agent.client:
+            known += [r.request_id for r in agent.client.in_flight]
+        ambiguous = any(other != rid and other.startswith(short) for other in known)
         logs = [
             e
             for e in self.logs
-            if e["agent"] == row.get("agent") and (rid in e["message"] or short in e["message"])
+            if e["agent"] == row.get("agent")
+            and (rid in e["message"] or (not ambiguous and short in e["message"]))
         ]
         return {
             "ok": True,
             "record": row,
             "deadline": agent.deadline() if agent else None,
+            "chain": self._chain(row) if row.get("previous_response_id") else [],
             "logs": logs[-50:],
         }
+
+    def _chain(self, row: dict[str, Any], limit: int = 50) -> list[dict[str, Any]]:
+        """The earlier turns of a Responses conversation, oldest first: each
+        request whose ``response_id`` the next one continues from. Stops at
+        the first turn it cannot find (``found: false``)."""
+        name = row.get("agent") or ""
+        agent = self.agents.get(name)
+        by_response: dict[str, dict[str, Any]] = {}
+        for record in agent.records if agent else []:
+            if record.response_id:
+                by_response.setdefault(record.response_id, record_to_dict(record))
+        turns: list[dict[str, Any]] = []
+        previous = row.get("previous_response_id")
+        stored: dict[str, dict[str, Any]] | None = None
+        while previous and len(turns) < limit:
+            found = by_response.get(previous)
+            if found is None:
+                if stored is None:  # read the store once, only when needed
+                    stored = {}
+                    for entry in self.store.entries([name]):
+                        if entry.get("response_id"):
+                            stored.setdefault(entry["response_id"], entry)
+                found = stored.get(previous)
+            if found is None:
+                turns.append({"response_id": previous, "found": False})
+                break
+            turns.append({"request_id": found["request_id"], "response_id": previous, "found": True})
+            previous = found.get("previous_response_id")
+            if any(t.get("response_id") == previous for t in turns):
+                break  # a loop: ids reused by the adapter
+        return list(reversed(turns))
 
     def snapshot(self) -> dict[str, Any]:
         now = time.time()

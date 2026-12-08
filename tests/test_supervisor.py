@@ -506,3 +506,60 @@ async def test_the_monitor_source_reads_a_running_supervisor(runtime_dir, relay_
     assert entries and all({"ts", "agent", "message"} <= set(e) for e in entries)
     with pytest.raises(SourceError):
         await asyncio.to_thread(source.snapshot)
+
+
+async def test_drain_holds_an_agent_and_restart_brings_it_back(runtime_dir, relay_url, adapter_url):
+    manifest = _manifest(
+        relay_url,
+        {
+            "one": {"key_env": "K1", "adapter_url": adapter_url},
+            "two": {"key_env": "K2", "adapter_url": adapter_url},
+        },
+        {"K1": "good-1", "K2": "good-2"},
+    )
+    task = asyncio.create_task(Supervisor(manifest).run())
+    await _until(lambda s: all(a["state"] == "connected" for a in s["agents"]))
+
+    async def ask(cmd, agent):
+        return await asyncio.to_thread(control.call, socket_path("test"), {"cmd": cmd, "agent": agent})
+
+    assert (await ask("drain", "one"))["ok"]
+    snapshot = await _until(lambda s: _by_name(s)["one"]["state"] == "closed")
+    assert "restart one" in _by_name(snapshot)["one"]["detail"]
+    assert _by_name(snapshot)["two"]["state"] == "connected"
+    assert (await ask("drain", "one")) == {"ok": False, "error": "one is not running"}
+
+    # draining the last one too keeps the supervisor up, waiting for a restart
+    assert (await ask("drain", "two"))["ok"]
+    await _until(lambda s: all(a["state"] == "closed" for a in s["agents"]))
+    await asyncio.sleep(0.3)
+    assert not task.done()
+
+    result = await asyncio.to_thread(CliRunner().invoke, cli, ["restart", "one", "--name", "test"])
+    assert result.exit_code == 0 and "one: restarting" in result.output
+    # the relay sends one request per connection: a second one counts
+    await _until(lambda s: _by_name(s)["one"]["state"] == "connected" and _by_name(s)["one"]["requests_total"] == 2)
+
+    assert (await ask("restart", "one"))["ok"]  # while connected: drain, reconnect
+    await _until(lambda s: _by_name(s)["one"]["requests_total"] == 3)
+    assert (await ask("restart", "nope")) == {"ok": False, "error": "no agent nope"}
+    result = await asyncio.to_thread(CliRunner().invoke, cli, ["drain", "nope", "--name", "test"])
+    assert result.exit_code == 1 and "no agent nope" in result.output
+    await _down(task)
+
+
+async def test_trace_does_not_take_another_requests_short_log_tag(runtime_dir):
+    from spectral_bridge.events import RequestRecord
+
+    manifest = _manifest("ws://127.0.0.1:1", {"one": {"key_env": "K1", "adapter_url": "http://127.0.0.1:1"}}, {"K1": "k"})
+    supervisor = Supervisor(manifest)
+    agent = supervisor.agents["one"]
+    for rid in ("err-500-a", "err-500-b", "abcdefgh-unique"):
+        agent.records.append(RequestRecord(request_id=rid, path="/v1/chat/completions", started_at=1.0, status=500, finished_at=2.0))
+    for message in ("[err-500-] target returned 500", "adapter returned 500 for err-500-a", "adapter returned 500 for err-500-b", "[abcdefgh] target returned 500"):
+        supervisor.logs.append({"ts": 1.0, "agent": "one", "source": "bridge", "level": "WARNING", "message": message})
+    answer = supervisor.trace({"id": "err-500-a"})
+    assert [e["message"] for e in answer["logs"]] == ["adapter returned 500 for err-500-a"]
+    answer = supervisor.trace({"id": "abcdefgh-unique"})
+    assert [e["message"] for e in answer["logs"]] == ["[abcdefgh] target returned 500"]
+    supervisor.store.close()
