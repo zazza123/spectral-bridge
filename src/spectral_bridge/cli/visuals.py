@@ -1,0 +1,301 @@
+"""The look shared by the monitor and the plain commands: palette, Boo the
+ghost, the title, and small Rich renderables (sparklines, bars, spectrogram).
+
+Needs Rich only, so the plain commands can use it without the ``[cli]`` extra.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Any
+
+from rich.text import Text
+
+# ── palette: principled-intelligence.com, navy to indigo, one mint accent ─────
+# red only for what failed or is down; amber only for waiting or reconnecting
+BG = "#0c1f3a"
+SURFACE = "#0e2442"
+PANEL = "#123057"
+BORDER = "#273c5a"
+INDIGO = "#1b2554"
+DIM = "#6f7f96"
+MUTED = "#98a4b4"
+INK = "#e8eef5"
+BRIGHT = "#ffffff"
+ACCENT = "#72e3c9"
+ACCENT_HI = "#7ff5d8"
+ACCENT_DEEP = "#3fb39b"
+ICE = "#dff2fe"
+AMBER = "#f5b445"
+RED = "#f26b6b"
+
+# ── Boo: a 16x16, 4-tone pixel ghost, drawn with half blocks (16 x 8 cells) ───
+# pixels: "." transparent, "1" ink (outline, eyes), "2" shade, "3" body, "4" accent
+_TONES = {"1": "#0e2442", "4": "#4fd1b5", "2": "#a6e8da", "3": "#f4fbff"}
+
+_HEAD = [
+    "......1111......",
+    "....11333311....",
+    "...1333333331...",
+    "..133333333331..",
+    ".13333333333321.",
+    ".13333333333321.",
+    "1333333333333321",
+    "1333333333333321",
+    "1333333333333321",
+    "1333333333333321",
+    "1333333333333321",
+    "1333333333333221",
+    "1333333333332221",
+    "1333333333322221",
+]
+
+MOODS = ("idle", "blink", "happy", "worried", "down", "sleep")
+
+
+def _hem(shift: int) -> list[str]:
+    """Four rounded lobes, 4 px each; ``shift`` ripples them sideways."""
+    row_a, row_b = [], []
+    for c in range(16):
+        phase = (c + shift) % 4
+        row_a.append("1" if phase in (0, 3) else ("2" if c >= 12 else "3"))
+        row_b.append("1" if phase in (1, 2) else ".")
+    row_a[0] = row_a[15] = "1"
+    return ["".join(row_a), "".join(row_b)]
+
+
+def _face(mood: str) -> dict[tuple[int, int], str]:
+    px: dict[tuple[int, int], str] = {}
+
+    def put(r: int, c: int, rows: list[str]) -> None:
+        for dr, line in enumerate(rows):
+            for dc, ch in enumerate(line):
+                if ch != " ":
+                    px[(r + dr, c + dc)] = ch
+
+    left, right = 4, 10  # left columns of the two eyes
+    if mood == "idle":
+        put(5, left, ["41", "11", "11"])
+        put(5, right, ["41", "11", "11"])
+        put(9, 7, ["11"])
+    elif mood == "blink":
+        put(7, left, ["11"])
+        put(7, right, ["11"])
+        put(9, 7, ["11"])
+    elif mood == "happy":
+        put(5, left - 1, [" 1 ", "1 1"])
+        put(5, right, [" 1 ", "1 1"])
+        put(8, 6, ["1  1"])
+        put(9, 7, ["11"])
+        put(8, 2, ["44"])
+        put(8, 12, ["44"])
+    elif mood == "worried":
+        put(4, left + 1, ["1"])
+        put(4, right, ["1"])
+        put(5, left, ["11", "41", "11"])
+        put(5, right, ["11", "41", "11"])
+        put(9, 6, [" 11 ", "1  1"])
+        put(2, 13, ["4"])
+        put(3, 13, ["4"])
+    elif mood == "down":
+        put(5, left - 1, ["1 1", " 1 ", "1 1"])
+        put(5, right, ["1 1", " 1 ", "1 1"])
+        put(9, 6, ["1111"])
+    elif mood == "sleep":
+        put(7, left - 1, ["111"])
+        put(7, right, ["111"])
+        put(9, 7, ["4"])
+    return px
+
+
+def ghost_pixels(mood: str = "idle", step: int = 0) -> list[str]:
+    """One 16x16 frame; ``step`` ripples the hem one pixel per step."""
+    rows = [list(r) for r in _HEAD + _hem(step % 4)]
+    for (r, c), ch in _face(mood).items():
+        rows[r][c] = ch
+    return ["".join(r) for r in rows]
+
+
+_ASCII = {
+    "idle": ["   .-----.   ", "  /       \\  ", " |  o   o  | ", " |    -    | ",
+             " |         | ", " |         | ", " |         | ", " '^-^-^-^-^' "],
+    "worried": ["   .-----.   ", "  /  ' '  \\  ", " |  O   O  | ", " |   /-\\   | ",
+                " |         | ", " |         | ", " |         | ", " '^-^-^-^-^' "],
+    "down": ["   .-----.   ", "  /       \\  ", " |  x   x  | ", " |   ---   | ",
+             " |         | ", " |         | ", " |         | ", " '^-^-^-^-^' "],
+}
+_ASCII["happy"] = [r.replace("o   o", "^   ^") for r in _ASCII["idle"]]
+_ASCII["blink"] = _ASCII["sleep"] = [r.replace("o   o", "-   -") for r in _ASCII["idle"]]
+
+
+def ghost(mood: str = "idle", step: int = 0, mode: str = "color") -> Text:
+    """Boo in a mood. mode: color (Rich maps it down to 256 or 16 colours),
+    mono (NO_COLOR: body lit, outline and face as gaps) or ascii (no Unicode)."""
+    if mode == "ascii":
+        return Text("\n".join(_ASCII[mood]))
+    pixels = ghost_pixels(mood, step)
+    text = Text()
+    for y in range(0, 16, 2):
+        top, bottom = pixels[y], pixels[y + 1]
+        for x in range(16):
+            if mode == "mono":
+                a, b = top[x] in "234", bottom[x] in "234"
+                text.append({(True, True): "█", (True, False): "▀", (False, True): "▄"}.get((a, b), " "))
+                continue
+            fg, bg = _TONES.get(top[x]), _TONES.get(bottom[x])
+            if fg and bg:
+                text.append("▀", style=f"{fg} on {bg}")
+            elif fg:
+                text.append("▀", style=fg)
+            elif bg:
+                text.append("▄", style=bg)
+            else:
+                text.append(" ")
+        if y < 14:
+            text.append("\n")
+    return text
+
+
+# ── the title: block-letter SPECTRAL, a small mint "bridge" under its right end
+# pre-rendered (figlet ANSI Shadow and Future) so nothing is needed at runtime
+_TITLE_TOP = ['███████╗██████╗ ███████╗ ██████╗████████╗██████╗  █████╗ ██╗', '██╔════╝██╔══██╗██╔════╝██╔════╝╚══██╔══╝██╔══██╗██╔══██╗██║', '███████╗██████╔╝█████╗  ██║        ██║   ██████╔╝███████║██║', '╚════██║██╔═══╝ ██╔══╝  ██║        ██║   ██╔══██╗██╔══██║██║', '███████║██║     ███████╗╚██████╗   ██║   ██║  ██║██║  ██║███████╗', '╚══════╝╚═╝     ╚══════╝ ╚═════╝   ╚═╝   ╚═╝  ╚═╝╚═╝  ╚═╝╚══════╝']
+_TITLE_ASCII = [' ____  ____  _____ ____ _____ ____      _    _', '/ ___||  _ \\| ____/ ___|_   _|  _ \\    / \\  | |', '\\___ \\| |_) |  _|| |     | | | |_) |  / _ \\ | |', ' ___) |  __/| |__| |___  | | |  _ <  / ___ \\| |___', '|____/|_|   |_____\\____| |_| |_| \\_\\/_/   \\_\\_____|']
+_TITLE_BRIDGE = ["┏┓ ┏━┓╻╺┳┓┏━╸┏━╸", "┣┻┓┣┳┛┃ ┃┃┃╺┓┣╸ ", "┗━┛╹┗╸╹╺┻┛┗━┛┗━╸"]
+
+
+def title(sub: str = "", mode: str = "color") -> Text:
+    """The title; ``sub`` is written small to the left of "bridge"."""
+    top = _TITLE_ASCII if mode == "ascii" else _TITLE_TOP
+    width = max(map(len, top))
+    color = mode == "color"
+    text = Text()
+    for line in top:
+        for ch in line:
+            text.append(ch, style=(f"bold {BRIGHT}" if ch == "█" else ACCENT_DEEP) if color else "bold")
+        text.append("\n")
+    if mode == "ascii":
+        word = "b r i d g e"
+        text.append(" " * max(0, width - len(word) - len(sub) - 2))
+        text.append(f"{sub}  " if sub else "  ", style=MUTED if color else "")
+        text.append(word, style="bold")
+        return text
+    for i, line in enumerate(_TITLE_BRIDGE):
+        label = sub if i == 2 else ""
+        text.append(f"{label:<{width - len(line)}}", style=MUTED if color else "")
+        text.append(line, style=f"bold {ACCENT}" if color else "bold")
+        if i < len(_TITLE_BRIDGE) - 1:
+            text.append("\n")
+    return text
+
+
+def render_mode(console: Any) -> str:
+    """The richest look the terminal can show: color, mono or ascii.
+
+    Rich already maps truecolor down to 256 or 16 colours from COLORTERM and
+    TERM, and turns colour off for NO_COLOR or a pipe."""
+    encoding = (getattr(console, "encoding", "") or "").lower()
+    if not encoding.startswith("utf"):
+        return "ascii"
+    if console.color_system is None or getattr(console, "no_color", False):
+        return "mono"
+    return "color"
+
+
+# ── small renderables ─────────────────────────────────────────────────────────
+_BLOCKS = " ▁▂▃▄▅▆▇█"
+
+
+def sparkline(values: list[float], color: str = ACCENT, hi: float | None = None) -> Text:
+    """One block per value, scaled to ``hi`` (the largest value by default)."""
+    top = hi or max(values or [1]) or 1
+    text = Text()
+    for v in values:
+        idx = 0 if v <= 0 else max(1, min(8, round(v / top * 8)))
+        text.append(_BLOCKS[idx], style=color)
+    return text
+
+
+def bar(frac: float, width: int, color: str, bg: str = BORDER) -> Text:
+    """A horizontal bar with eighth-block precision."""
+    frac = max(0.0, min(1.0, frac))
+    full = frac * width
+    n = int(full)
+    text = Text("█" * n, style=color)
+    partial = " ▏▎▍▌▋▊▉"[int((full - n) * 8)] if n < width else " "
+    if partial != " ":
+        text.append(partial, style=f"{color} on {bg}")
+        n += 1
+    text.append(" " * (width - n), style=f"on {bg}")
+    return text
+
+
+# navy → indigo → teal → mint → ice → white
+_RAMP = [
+    (12, 31, 58), (27, 37, 84), (30, 78, 100), (63, 179, 155),
+    (114, 227, 201), (166, 240, 222), (223, 242, 254), (255, 255, 255),
+]
+
+
+def ramp(x: float) -> str:
+    x = max(0.0, min(1.0, x))
+    pos = x * (len(_RAMP) - 1)
+    i = int(pos)
+    j = min(i + 1, len(_RAMP) - 1)
+    f = pos - i
+    r, g, b = (int(_RAMP[i][k] + (_RAMP[j][k] - _RAMP[i][k]) * f) for k in range(3))
+    return f"rgb({r},{g},{b})"
+
+
+_TICKS = ((10, "10ms"), (100, "100ms"), (1000, "1s"), (10_000, "10s"), (60_000, "1m"))
+
+
+def spectrogram(
+    points: list[tuple[float, float]],
+    now: float,
+    *,
+    columns: int = 60,
+    seconds_per_column: float = 10.0,
+    rows: int = 8,
+    lo_ms: float = 10.0,
+    hi_ms: float = 120_000.0,
+    label_width: int = 6,
+) -> Text:
+    """Time × log latency, colour = how many requests: each point is
+    (finished_at, latency ms). Two latency bins per text row (half blocks)."""
+    bins = rows * 2
+    lo, hi = math.log(lo_ms), math.log(hi_ms)
+    grid = [[0] * columns for _ in range(bins)]
+    for finished_at, ms in points:
+        x = columns - 1 - int((now - finished_at) // seconds_per_column)
+        if not 0 <= x < columns:
+            continue
+        y = int((math.log(max(ms, lo_ms)) - lo) / (hi - lo) * bins)
+        grid[max(0, min(bins - 1, y))][x] += 1
+    peak = max((max(r) for r in grid), default=0) or 1
+    labels = {}
+    for ms, label in _TICKS:
+        y = int((math.log(ms) - lo) / (hi - lo) * bins)
+        labels[(bins - 1 - y) // 2] = label
+    empty = "rgb(15,23,42)"
+    text = Text()
+    for line in range(rows):
+        top_bin, bottom_bin = bins - 1 - 2 * line, bins - 2 - 2 * line
+        label = labels.get(line, "")
+        text.append(f"{label:>{label_width}} ", style=MUTED)
+        text.append("┤" if label else "│", style=BORDER)
+        for x in range(columns):
+            a, b = grid[top_bin][x], grid[bottom_bin][x]
+            fg = ramp(0.15 + 0.85 * math.log1p(a) / math.log1p(peak)) if a else empty
+            bg = ramp(0.15 + 0.85 * math.log1p(b) / math.log1p(peak)) if b else empty
+            text.append("▀", style=f"{fg} on {bg}")
+        text.append("\n")
+    text.append(" " * label_width + " └" + "─" * columns + "\n", style=BORDER)
+    axis = [" "] * columns
+    span_min = columns * seconds_per_column / 60
+    for frac in (0.75, 0.5, 0.25):
+        label = f"-{span_min * frac:.0f}m"
+        pos = int(columns * (1 - frac))
+        axis[pos : pos + len(label)] = label
+    axis[columns - 3 :] = "now"
+    text.append(" " * (label_width + 2) + "".join(axis), style=MUTED)
+    return text
