@@ -1393,10 +1393,14 @@ def _slow_completion_app(delay: float):
 async def test_short_request_timeout_times_out_slow_adapter(
     roundtrip, make_asgi_server
 ):
-    """A completion slower than request_timeout fails with 503 (adapter timed out)."""
+    """A completion slower than request_timeout fails with 504, and says it timed
+    out: a slow adapter is not reported as an unavailable one (503)."""
     slow_url = make_asgi_server(_slow_completion_app(0.5))
     response = (await roundtrip(slow_url, ["slow"], request_timeout=0.2))["slow"]
-    assert response["payload"]["status"] == 503
+    assert response["payload"]["status"] == 504
+    assert response["payload"]["body"] == {
+        "error": {"message": "adapter timed out after 0.2s"}
+    }
 
 
 async def test_generous_request_timeout_allows_slow_adapter(

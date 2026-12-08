@@ -466,9 +466,18 @@ class RelayClient:
         try:
             resp = await self._http.post(url, json=body, headers=adapter_headers)
             response_body = resp.json()
-        except (httpx.ConnectError, httpx.TimeoutException) as exc:
+        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
             logger.warning("adapter unavailable (%r)", exc)
             return _error_payload(503, "adapter unavailable")
+        except httpx.TimeoutException as exc:
+            # the adapter is there, but slower than request_timeout: not the
+            # same failure as one that is down, and not fixed the same way
+            logger.warning(
+                "adapter timed out after %gs (%r)", self._request_timeout, exc
+            )
+            return _error_payload(
+                504, f"adapter timed out after {self._request_timeout:g}s"
+            )
         except Exception:
             logger.exception("error handling request %s", request_id)
             return _error_payload(500, "internal relay client error")
