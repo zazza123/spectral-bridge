@@ -29,11 +29,14 @@ src/spectral_bridge/     # Relay client SDK and CLI
     adapters.py          # spawning and restarting built-in adapters
     manifest.py          # bridge.toml
     supervisor.py        # `up`: many agents in one process, control socket
-    fleet.py             # up, ps, logs, down
+    fleet.py             # up, ps, logs, down, drain, restart
     control.py           # client side of the control socket
     capture.py           # capture store: request records on disk, redaction
     debug.py             # requests, trace
     send.py              # send: call an adapter directly
+    replay.py            # replay, diff: captured requests again, saved runs
+    doctor.py            # doctor: can each agent run, and how to fix it
+    config.py            # config show/check: resolved settings and their source
     visuals.py           # palette, Boo the ghost, title, sparklines (Rich only)
     monitor/             # `monitor`: Textual app, from the [cli] extra
 adapters/                # Each adapter is self-contained (any language)
