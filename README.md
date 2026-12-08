@@ -62,7 +62,9 @@ spectral-bridge start \
   --target  <your-ai-system-url>
 ```
 
-This starts the adapter locally, connects to the [Spectral](https://spectral.principled.app) relay, and begins forwarding requests.
+This starts the adapter locally, connects to the [Spectral](https://spectral.principled.app) relay, and begins forwarding requests. If the adapter exits, it is restarted. A `--port` that is already in use is refused, and `--port 0` picks a free one.
+
+`start` and `start-relay` exit with `0` after a shutdown you asked for (Ctrl+C, SIGTERM), and with `1` when they stop on their own: the relay refused the key, it speaks another protocol version, or the adapter keeps exiting.
 
 The same setup is also available as a [container image](https://github.com/Principled-Intelligence/spectral-bridge/pkgs/container/spectral-bridge) — no ports to publish, since all connections are outbound:
 
