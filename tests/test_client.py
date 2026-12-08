@@ -15,6 +15,18 @@ from spectral_bridge.client import (
     RelayClient,
     _headers_for_adapter,
 )
+from spectral_bridge.events import (
+    CloseReason,
+    ErrorOrigin,
+    RequestFinished,
+    RequestStarted,
+    ResponseAcked,
+    ResponseDropped,
+    State,
+    StateChanged,
+    parse_server_timing,
+    usage_tokens,
+)
 
 # ── _headers_for_adapter ─────────────────────────────────────────────────────
 
@@ -889,11 +901,11 @@ async def test_expired_responses_are_dropped_as_new_ones_are_held(monkeypatch):
     expired = {"type": "response", "request_id": "old", "payload": {"status": 200}}
     client._unacked = {"old": (time.monotonic() - 1, expired)}
 
-    async def call_adapter(request_id, payload):
+    async def call_adapter(record, payload):
         return {"status": 200, "headers": {}, "body": {}}
 
     monkeypatch.setattr(client, "_call_adapter", call_adapter)
-    await client._handle_request("new", {})
+    await client._handle_request(client_mod._new_record("new", {}, 0), {})
 
     assert list(client._unacked) == ["new"]
 
@@ -1433,3 +1445,471 @@ async def test_payload_too_big_stops_client(make_relay_server):
         _client(url, "http://localhost:1", max_ws_message_bytes=max_bytes).run(),
         timeout=5,
     )
+
+
+# ── Events: requests ──────────────────────────────────────────────────────────
+
+
+def _json_app(status: int, body: object, headers: list | None = None, seen=None):
+    """An adapter answering every POST with `status` and `body` (bytes are sent
+    as they are), recording the request headers it got in `seen`."""
+
+    async def app(scope, receive, send):
+        if scope["type"] != "http":
+            return
+        await receive()
+        if seen is not None:
+            seen.append({k.decode(): v.decode() for k, v in scope["headers"]})
+        out = body if isinstance(body, bytes) else json.dumps(body).encode()
+        await send(
+            {
+                "type": "http.response.start",
+                "status": status,
+                "headers": [(b"content-type", b"application/json"), *(headers or [])],
+            }
+        )
+        await send({"type": "http.response.body", "body": out})
+
+    return app
+
+
+def _records(events: list) -> dict:
+    """request_id -> the kinds of request events seen for it, in order."""
+    by_id: dict[str, list[str]] = {}
+    for event in events:
+        record = getattr(event, "record", None)
+        if record is not None:
+            by_id.setdefault(record.request_id, []).append(type(event).__name__)
+    return by_id
+
+
+def _finished(events: list, request_id: str):
+    return next(
+        e.record
+        for e in events
+        if isinstance(e, RequestFinished) and e.record.request_id == request_id
+    )
+
+
+async def test_events_report_a_successful_request(roundtrip, make_asgi_server):
+    """A request is reported started, then finished, with what the adapter said
+    about tokens, timing and the response id."""
+    seen: list[dict] = []
+    app = _json_app(
+        200,
+        {
+            "id": "resp_1",
+            "output": [],
+            "usage": {"input_tokens": 812, "output_tokens": 164},
+        },
+        headers=[(b"server-timing", b'retrieval;dur=400, model;dur=4100.5;desc="llm"')],
+        seen=seen,
+    )
+    events: list = []
+    await roundtrip(
+        make_asgi_server(app),
+        ["req-1"],
+        path="/v1/responses",
+        body={"input": "hi", "previous_response_id": "resp_0"},
+        on_event=events.append,
+    )
+
+    assert _records(events)["req-1"] == ["RequestStarted", "RequestFinished"]
+    record = _finished(events, "req-1")
+    assert record.ok and record.status == 200 and record.error_origin is None
+    assert record.path == "/v1/responses"
+    assert record.request_bytes > 0 and record.response_bytes > 0
+    assert record.adapter_ms is not None and record.adapter_ms >= 0
+    assert (record.input_tokens, record.output_tokens) == (812, 164)
+    assert record.server_timing == {"retrieval": 400.0, "model": 4100.5}
+    assert (record.previous_response_id, record.response_id) == ("resp_0", "resp_1")
+    assert seen[0]["x-spectral-request-id"] == "req-1"
+
+
+async def test_chat_usage_names_are_read(roundtrip, make_asgi_server):
+    app = _json_app(
+        200,
+        {"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 3}},
+    )
+    events: list = []
+    await roundtrip(make_asgi_server(app), ["req-1"], on_event=events.append)
+    record = _finished(events, "req-1")
+    assert (record.input_tokens, record.output_tokens) == (10, 3)
+
+
+@pytest.mark.parametrize(
+    "error, origin",
+    [
+        ({"message": "boom"}, ErrorOrigin.ADAPTER_HTTP),
+        ({"message": "slow", "type": "target_timeout"}, ErrorOrigin.TARGET_TIMEOUT),
+        ({"message": "down", "type": "target_connect"}, ErrorOrigin.TARGET_CONNECT),
+        ({"message": "odd", "type": "something_else"}, ErrorOrigin.ADAPTER_HTTP),
+    ],
+)
+async def test_adapter_errors_keep_their_origin(
+    roundtrip, make_asgi_server, error, origin
+):
+    """An adapter's own error is forwarded unchanged, and reported with the
+    origin it names, if it names one this client knows."""
+    events: list = []
+    responses = await roundtrip(
+        make_asgi_server(_json_app(504, {"error": error})),
+        ["req-1"],
+        on_event=events.append,
+    )
+    assert responses["req-1"]["payload"]["body"] == {"error": error}
+    record = _finished(events, "req-1")
+    assert (record.status, record.error_origin) == (504, origin)
+    assert record.message == error["message"]
+
+
+async def test_slow_adapter_is_reported_as_a_timeout(roundtrip, make_asgi_server):
+    events: list = []
+    await roundtrip(
+        make_asgi_server(_slow_completion_app(0.5)),
+        ["slow"],
+        request_timeout=0.2,
+        on_event=events.append,
+    )
+    record = _finished(events, "slow")
+    assert (record.status, record.error_origin) == (504, ErrorOrigin.ADAPTER_TIMEOUT)
+    assert record.message == "adapter timed out after 0.2s"
+
+
+async def test_unreachable_adapter_is_reported_as_connect(roundtrip):
+    dead = await asyncio.start_server(lambda r, w: None, "127.0.0.1", 0)
+    dead_url = f"http://127.0.0.1:{dead.sockets[0].getsockname()[1]}"
+    dead.close()
+    await dead.wait_closed()
+
+    events: list = []
+    await roundtrip(dead_url, ["req-dead"], on_event=events.append)
+    record = _finished(events, "req-dead")
+    assert (record.status, record.error_origin) == (503, ErrorOrigin.ADAPTER_CONNECT)
+
+
+async def test_adapter_body_that_is_not_json_is_a_502(roundtrip, make_asgi_server):
+    """An adapter answering with something that is not JSON is a bad gateway,
+    not a bug in this client."""
+    events: list = []
+    responses = await roundtrip(
+        make_asgi_server(_json_app(200, b"<html>oops</html>")),
+        ["req-1"],
+        on_event=events.append,
+    )
+    assert responses["req-1"]["payload"]["status"] == 502
+    assert responses["req-1"]["payload"]["body"] == {
+        "error": {"message": "adapter returned a body that is not json"}
+    }
+    assert _finished(events, "req-1").error_origin == ErrorOrigin.ADAPTER_INVALID
+
+
+async def test_unknown_path_is_reported_as_refused(roundtrip, adapter_url):
+    events: list = []
+    await roundtrip(adapter_url, ["req-1"], path="/admin", on_event=events.append)
+    record = _finished(events, "req-1")
+    assert (record.status, record.error_origin) == (404, ErrorOrigin.BRIDGE_REFUSED)
+
+
+async def test_too_large_response_is_reported(roundtrip, make_asgi_server):
+    events: list = []
+    await roundtrip(
+        make_asgi_server(_json_app(200, {"content": "x" * 5000})),
+        ["req-1"],
+        max_ws_message_bytes=2000,
+        on_event=events.append,
+    )
+    record = _finished(events, "req-1")
+    assert (record.status, record.error_origin) == (502, ErrorOrigin.FRAME_TOO_LARGE)
+
+
+async def test_request_id_header_is_set_by_the_client(
+    make_relay_server, make_asgi_server
+):
+    """The adapter always gets the relay's request id in X-Spectral-Request-Id,
+    whatever the request frame's own headers say; traceparent is passed on and
+    recorded."""
+    seen: list[dict] = []
+    adapter = make_asgi_server(_json_app(200, {"choices": []}, seen=seen))
+    events: list = []
+    received: asyncio.Future = asyncio.get_running_loop().create_future()
+    trace = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+
+    async def relay(ws):
+        await ws.send(CONNECTED)
+        frame = request_frame("req-1")
+        frame["payload"]["headers"] = {
+            "X-Spectral-Request-Id": "spoofed",
+            "traceparent": trace,
+        }
+        await ws.send(json.dumps(frame))
+        received.set_result(await recv_response(ws))
+        await ws.recv()
+
+    url = await make_relay_server(relay)
+    async with running_client(_client(url, adapter, on_event=events.append)):
+        await asyncio.wait_for(received, timeout=10)
+
+    assert seen[0]["x-spectral-request-id"] == "req-1"
+    assert seen[0]["traceparent"] == trace
+    assert _finished(events, "req-1").traceparent == trace
+
+
+async def test_acked_response_is_reported(make_relay_server, adapter_url):
+    events: list = []
+    acked = asyncio.Event()
+
+    def on_event(event):
+        events.append(event)
+        if isinstance(event, ResponseAcked):
+            acked.set()
+
+    async def relay(ws):
+        await ws.send(CONNECTED)
+        await ws.send(json.dumps(request_frame("req-1")))
+        response = await recv_response(ws)
+        await ws.send(json.dumps({"type": "ack", "request_id": response["request_id"]}))
+        await ws.recv()
+
+    url = await make_relay_server(relay)
+    client = _client(url, adapter_url, on_event=on_event)
+    async with running_client(client):
+        await asyncio.wait_for(acked.wait(), timeout=10)
+        assert client.in_flight == []
+
+    assert _records(events)["req-1"] == [
+        "RequestStarted",
+        "RequestFinished",
+        "ResponseAcked",
+    ]
+    assert _finished(events, "req-1").acked
+
+
+async def test_expired_response_is_reported_dropped(monkeypatch):
+    events: list = []
+    client = _client(
+        "ws://relay.test/connect", "http://localhost:1", on_event=events.append
+    )
+    old = client_mod._new_record("old", {}, 0)
+    client._records["old"] = old
+    client._unacked = {"old": (time.monotonic() - 1, {"type": "response"})}
+
+    async def call_adapter(record, payload):
+        return {"status": 200, "headers": {}, "body": {}}
+
+    monkeypatch.setattr(client, "_call_adapter", call_adapter)
+    await client._handle_request(client_mod._new_record("new", {}, 0), {})
+
+    assert any(isinstance(e, ResponseDropped) and e.record is old for e in events)
+
+
+async def test_in_flight_lists_requests_waiting_for_the_adapter(
+    make_relay_server, make_asgi_server
+):
+    slow = make_asgi_server(_slow_completion_app(1.0))
+    started = asyncio.Event()
+
+    def on_event(event):
+        if isinstance(event, RequestStarted):
+            started.set()
+
+    async def relay(ws):
+        await ws.send(CONNECTED)
+        await ws.send(json.dumps(request_frame("req-1")))
+        await ws.recv()
+        await ws.recv()
+
+    url = await make_relay_server(relay)
+    client = _client(url, slow, on_event=on_event)
+    async with running_client(client):
+        await asyncio.wait_for(started.wait(), timeout=10)
+        assert [r.request_id for r in client.in_flight] == ["req-1"]
+
+
+async def test_failing_event_handler_does_not_break_the_client(
+    roundtrip, adapter_url, caplog
+):
+    def on_event(event):
+        raise RuntimeError("handler bug")
+
+    responses = await roundtrip(adapter_url, ["req-1"], on_event=on_event)
+    assert responses["req-1"]["payload"]["status"] == 200
+    assert "event handler failed" in caplog.text
+
+
+# ── Events: connection state and close reason ─────────────────────────────────
+
+
+def _states(events: list) -> list:
+    return [e.state for e in events if isinstance(e, StateChanged)]
+
+
+async def test_state_follows_the_connection(make_relay_server, adapter_url):
+    events: list = []
+    connected = asyncio.Event()
+
+    def on_event(event):
+        events.append(event)
+        if isinstance(event, StateChanged) and event.state == State.CONNECTED:
+            connected.set()
+
+    async def relay(ws):
+        await ws.send(CONNECTED)
+        await ws.recv()
+
+    url = await make_relay_server(relay)
+    client = _client(url, adapter_url, on_event=on_event)
+    assert client.state == State.IDLE and client.close_reason is None
+    async with running_client(client):
+        await asyncio.wait_for(connected.wait(), timeout=5)
+        assert client.state == State.CONNECTED
+
+    assert _states(events) == [State.CONNECTING, State.CONNECTED, State.CLOSED]
+    assert client.close_reason == CloseReason.CANCELLED
+
+
+async def test_refused_key_is_the_close_reason(make_relay_server, adapter_url):
+    events: list = []
+
+    async def relay(ws):
+        await ws.close(code=4001, reason="unauthorized")
+
+    url = await make_relay_server(relay)
+    client = _client(url, adapter_url, on_event=events.append)
+    await asyncio.wait_for(client.run(), timeout=5)
+
+    assert client.state == State.CLOSED
+    assert client.close_reason == CloseReason.AUTHENTICATION
+    closed = [e for e in events if isinstance(e, StateChanged)][-1]
+    assert closed.close_reason == CloseReason.AUTHENTICATION
+    assert closed.detail == "4001 authentication failed"
+
+
+async def test_handshake_401_is_an_authentication_close():
+    server = await _serve_http_status(b"401 Unauthorized")
+    port = server.sockets[0].getsockname()[1]
+    try:
+        client = _client(f"ws://127.0.0.1:{port}", "http://localhost:1")
+        await asyncio.wait_for(client.run(), timeout=5)
+    finally:
+        server.close()
+    assert client.close_reason == CloseReason.AUTHENTICATION
+
+
+async def test_protocol_version_is_the_close_reason(make_relay_server, adapter_url):
+    async def relay(ws):
+        await ws.send(json.dumps({"type": "connected", "protocol": 99}))
+        await ws.recv()
+
+    url = await make_relay_server(relay)
+    client = _client(url, adapter_url)
+    await asyncio.wait_for(client.run(), timeout=5)
+    assert client.close_reason == CloseReason.PROTOCOL_VERSION
+
+
+async def test_frame_too_large_is_the_close_reason(make_relay_server):
+    async def relay(ws):
+        await ws.send(CONNECTED)
+        await ws.send("x" * 100)
+        await ws.recv()
+
+    url = await make_relay_server(relay)
+    client = _client(url, "http://localhost:1", max_ws_message_bytes=50)
+    await asyncio.wait_for(client.run(), timeout=5)
+    assert client.close_reason == CloseReason.FRAME_TOO_LARGE
+
+
+async def test_reconnecting_is_reported(make_relay_server, adapter_url):
+    events: list = []
+    second = asyncio.Event()
+    connections = 0
+
+    def on_event(event):
+        events.append(event)
+        if (
+            isinstance(event, StateChanged)
+            and event.state == State.CONNECTED
+            and connections == 2
+        ):
+            second.set()
+
+    async def relay(ws):
+        nonlocal connections
+        connections += 1
+        await ws.send(CONNECTED)
+        if connections == 1:
+            await ws.close(code=4003, reason="rotate")
+            return
+        await ws.recv()
+
+    url = await make_relay_server(relay)
+    async with running_client(_client(url, adapter_url, on_event=on_event)):
+        await asyncio.wait_for(second.wait(), timeout=10)
+
+    assert _states(events)[:4] == [
+        State.CONNECTING,
+        State.CONNECTED,
+        State.RECONNECTING,
+        State.CONNECTING,
+    ]
+    reconnecting = next(
+        e for e in events if isinstance(e, StateChanged) and e.state == State.RECONNECTING
+    )
+    assert reconnecting.detail.startswith("relay rotated the connection")
+
+
+async def test_shutdown_drains_then_closes(make_relay_server, adapter_url):
+    events: list = []
+    connected = asyncio.Event()
+
+    def on_event(event):
+        events.append(event)
+        if isinstance(event, StateChanged) and event.state == State.CONNECTED:
+            connected.set()
+
+    async def relay(ws):
+        await ws.send(CONNECTED)
+        with contextlib.suppress(Exception):
+            await ws.recv()
+
+    url = await make_relay_server(relay)
+    client = _client(url, adapter_url, on_event=on_event)
+    task = asyncio.create_task(client.run())
+    await asyncio.wait_for(connected.wait(), timeout=5)
+    client.shutdown()
+    await asyncio.wait_for(task, timeout=10)
+
+    assert _states(events)[-2:] == [State.DRAINING, State.CLOSED]
+    assert client.close_reason == CloseReason.SHUTDOWN
+
+
+# ── Events: parsing helpers ───────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "header, expected",
+    [
+        (None, {}),
+        ("", {}),
+        ("db;dur=53", {"db": 53.0}),
+        ('model;desc="llm";dur=1200.5, cache', {"model": 1200.5}),
+        ("tool;dur=1, tool;dur=2.5", {"tool": 3.5}),
+        ('x;dur="7"', {"x": 7.0}),
+    ],
+)
+def test_parse_server_timing(header, expected):
+    assert parse_server_timing(header) == expected
+
+
+@pytest.mark.parametrize(
+    "body, expected",
+    [
+        ({"usage": {"prompt_tokens": 1, "completion_tokens": 2}}, (1, 2)),
+        ({"usage": {"input_tokens": 3, "output_tokens": 4}}, (3, 4)),
+        ({"usage": {"input_tokens": True}}, (None, None)),
+        ({"usage": "n/a"}, (None, None)),
+        (["not", "a", "dict"], (None, None)),
+    ],
+)
+def test_usage_tokens(body, expected):
+    assert usage_tokens(body) == expected
