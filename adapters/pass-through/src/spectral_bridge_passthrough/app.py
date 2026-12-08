@@ -33,6 +33,17 @@ def _for_log(value: object) -> str:
 
 TARGET_URL = os.environ.get("TARGET_URL", "").rstrip("/")
 
+# seconds to wait for the target; kept a little under the relay client's own
+# request timeout (600 s by default), so a slow target is reported by this
+# adapter as target_timeout rather than by the client as adapter_timeout
+DEFAULT_TARGET_TIMEOUT = 595.0
+TARGET_TIMEOUT = os.environ.get("TARGET_TIMEOUT", "")
+
+# set by `spectral-bridge start` for each adapter it spawns, and echoed by
+# /health: the CLI checks it to be sure it reached its own adapter, not another
+# process listening on the same port
+ADAPTER_NONCE = os.environ.get("SPECTRAL_BRIDGE_ADAPTER_NONCE", "")
+
 _HOP_BY_HOP_HEADERS = frozenset(
     {
         "connection",
@@ -75,12 +86,26 @@ def _forward_headers(request: Request) -> dict[str, str]:
 async def lifespan(app: FastAPI):
     if not TARGET_URL:
         raise RuntimeError("TARGET_URL environment variable is required")
-    client = httpx.AsyncClient(timeout=30)
+    timeout = _target_timeout()
+    client = httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=10.0))
     app.state.http_client = client
+    app.state.target_timeout = timeout
     try:
         yield
     finally:
         await client.aclose()
+
+
+def _target_timeout() -> float:
+    if not TARGET_TIMEOUT:
+        return DEFAULT_TARGET_TIMEOUT
+    try:
+        timeout = float(TARGET_TIMEOUT)
+    except ValueError:
+        timeout = 0.0
+    if timeout <= 0:
+        raise RuntimeError("TARGET_TIMEOUT must be a positive number of seconds")
+    return timeout
 
 
 app = FastAPI(title="spectral-bridge pass-through adapter", lifespan=lifespan)
@@ -94,7 +119,10 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "target": TARGET_URL}
+    body = {"status": "ok", "target": TARGET_URL}
+    if ADAPTER_NONCE:
+        body["nonce"] = ADAPTER_NONCE
+    return body
 
 
 async def _forward(path: str, body: BaseModel, request: Request) -> JSONResponse:
@@ -106,11 +134,25 @@ async def _forward(path: str, body: BaseModel, request: Request) -> JSONResponse
         resp = await client.post(
             url, json=body.model_dump(exclude_unset=True), headers=headers
         )
-    except (httpx.ConnectError, httpx.TimeoutException) as exc:
+    except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
         log.warning("target unreachable: %s", exc)
         return JSONResponse(
             status_code=502,
-            content={"error": {"message": "target unreachable"}},
+            content={
+                "error": {"message": "target unreachable", "type": "target_connect"}
+            },
+        )
+    except httpx.TimeoutException as exc:
+        timeout = getattr(request.app.state, "target_timeout", DEFAULT_TARGET_TIMEOUT)
+        log.warning("target timed out after %gs: %r", timeout, exc)
+        return JSONResponse(
+            status_code=504,
+            content={
+                "error": {
+                    "message": f"target timed out after {timeout:g}s",
+                    "type": "target_timeout",
+                }
+            },
         )
 
     try:
