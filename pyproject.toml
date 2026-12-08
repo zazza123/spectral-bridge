@@ -19,6 +19,7 @@ dependencies = [
 
 [project.optional-dependencies]
 pass-through = ["spectral-bridge-adapter-pass-through"]
+cli = ["textual>=8.0"]
 
 [tool.uv.sources]
 spectral-bridge-adapter-pass-through = { path = "adapters/pass-through", editable = true }
@@ -32,6 +33,7 @@ dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.24",
     "spectral-bridge-adapter-pass-through",
+    "textual>=8.0",
 ]
 
 [tool.pytest.ini_options]
