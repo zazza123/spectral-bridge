@@ -12,6 +12,7 @@ Commands:
   requests     — a running supervisor's recent requests
   trace        — everything about one request
   send         — a request straight to an agent's adapter, without the relay
+  monitor      — a live view of a running fleet (needs the [cli] extra)
 """
 
 from __future__ import annotations
@@ -328,9 +329,10 @@ def start(
 def _add_fleet_commands() -> None:
     from spectral_bridge.cli.debug import requests, trace
     from spectral_bridge.cli.fleet import down, logs, ps, up
+    from spectral_bridge.cli.monitor import monitor
     from spectral_bridge.cli.send import send
 
-    for command in (up, ps, logs, down, requests, trace, send):
+    for command in (up, ps, logs, down, requests, trace, send, monitor):
         cli.add_command(command)
 
 

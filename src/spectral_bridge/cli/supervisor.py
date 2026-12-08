@@ -58,6 +58,8 @@ RECORDS_PER_AGENT = 2000
 LOG_ENTRIES = 5000
 # the window ps reports rates and latencies over
 WINDOW_SECONDS = 300.0
+#: minutes of request counts in a snapshot, oldest first (the monitor's sparkline)
+SPARK_MINUTES = 24
 
 #: agent states beyond the client's own: before the client exists, and after
 #: it stopped without being asked to
@@ -189,6 +191,11 @@ class AgentRuntime:
         errors = [r for r in recent if not r.ok]
         tokens = sum((r.input_tokens or 0) + (r.output_tokens or 0) for r in last_minute)
         last = self.last_error
+        per_min = [0] * SPARK_MINUTES
+        for r in self.records:
+            age = int((now - r.started_at) // 60)
+            if 0 <= age < SPARK_MINUTES:
+                per_min[SPARK_MINUTES - 1 - age] += 1
         return {
             "name": self.spec.name,
             "state": self.state,
@@ -213,6 +220,7 @@ class AgentRuntime:
             "requests_window": len(recent),
             "errors_window": len(errors),
             "req_per_min": len(last_minute),
+            "per_min": per_min,
             "tok_per_min": tokens,
             "p50_ms": round(_quantile(durations, 0.5), 1) if durations else None,
             "p95_ms": round(_quantile(durations, 0.95), 1) if durations else None,

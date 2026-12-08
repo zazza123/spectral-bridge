@@ -117,6 +117,7 @@ async def test_agents_connect_serve_and_go_down(runtime_dir, relay_url, adapter_
     assert one["adapter"]["kind"] == "external"
     assert one["errors_total"] == 0 and one["req_per_min"] == 1
     assert one["p50_ms"] is not None and one["uptime_s"] is not None
+    assert len(one["per_min"]) == 24 and one["per_min"][-1] == 1 and sum(one["per_min"]) == 1
     assert snapshot["fleet"]["name"] == "test"
     assert oct(socket_path("test").stat().st_mode & 0o777) == "0o600"
 
@@ -264,7 +265,7 @@ async def test_a_stale_socket_is_replaced(runtime_dir, relay_url, adapter_url):
 
 
 def test_commands_without_a_supervisor_exit_3(runtime_dir):
-    for args in (["ps"], ["logs"], ["down"]):
+    for args in (["ps"], ["logs"], ["down"], ["monitor"]):
         result = CliRunner().invoke(cli, [*args, "--name", "ghost"])
         assert result.exit_code == 3, (args, result.output)
         assert "no supervisor named 'ghost'" in result.output
@@ -471,3 +472,37 @@ async def test_requests_lists_and_filters(runtime_dir, relay_url, adapter_url, m
 def test_trace_needs_an_id_or_last(runtime_dir):
     result = CliRunner().invoke(cli, ["trace", "--name", "test"])
     assert result.exit_code == 2 and "--last" in result.output
+
+
+async def test_the_monitor_source_reads_a_running_supervisor(runtime_dir, relay_url, adapter_url):
+    from spectral_bridge.cli.monitor.source import SocketSource, SourceError
+
+    manifest = _manifest(relay_url, {"one": {"key_env": "K1", "adapter_url": adapter_url}}, {"K1": "good"})
+    task = asyncio.create_task(Supervisor(manifest).run())
+    await _until(lambda s: s["agents"][0]["requests_total"] == 1)
+    source = SocketSource(socket_path("test"))
+
+    snapshot = await asyncio.to_thread(source.snapshot)
+    assert snapshot["agents"][0]["name"] == "one"
+    rows = await asyncio.to_thread(source.requests, ["one"])
+    assert [r["request_id"] for r in rows] == ["req-1"]
+    answer = await asyncio.to_thread(source.trace, "req-1")
+    assert answer["record"]["agent"] == "one"
+    with pytest.raises(SourceError, match="no request"):
+        await asyncio.to_thread(source.trace, "nope")
+
+    entries, stop = [], threading.Event()
+
+    def collect(entry):
+        entries.append(entry)
+        if len(entries) >= 2:
+            stop.set()
+
+    thread = threading.Thread(target=source.follow_logs, args=(collect, stop), daemon=True)
+    thread.start()
+    await _down(task)
+    await asyncio.to_thread(thread.join, 5)
+    assert not thread.is_alive()  # the stream ends with the supervisor
+    assert entries and all({"ts", "agent", "message"} <= set(e) for e in entries)
+    with pytest.raises(SourceError):
+        await asyncio.to_thread(source.snapshot)
