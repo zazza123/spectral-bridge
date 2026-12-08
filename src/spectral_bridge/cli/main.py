@@ -9,6 +9,9 @@ Commands:
   up           — run every agent of a bridge.toml under one supervisor
   ps, logs     — show a running supervisor's agents and logs
   down         — drain and stop a running supervisor
+  requests     — a running supervisor's recent requests
+  trace        — everything about one request
+  send         — a request straight to an agent's adapter, without the relay
 """
 
 from __future__ import annotations
@@ -323,9 +326,11 @@ def start(
 
 
 def _add_fleet_commands() -> None:
+    from spectral_bridge.cli.debug import requests, trace
     from spectral_bridge.cli.fleet import down, logs, ps, up
+    from spectral_bridge.cli.send import send
 
-    for command in (up, ps, logs, down):
+    for command in (up, ps, logs, down, requests, trace, send):
         cli.add_command(command)
 
 
