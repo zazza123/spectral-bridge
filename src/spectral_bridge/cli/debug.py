@@ -29,7 +29,8 @@ from spectral_bridge.cli.fleet import (
 from spectral_bridge.cli.supervisor import socket_path
 
 _INK, _MUTED, _ICE = "#e8eef5", "#98a4b4", "#dff2fe"
-_SEGMENT_STYLES = [_OK, _WARN, _ICE, "#3fb39b", _MUTED]
+# never amber or red here: they mean waiting and failed
+_SEGMENT_STYLES = [_OK, _ICE, "#a6e8da", "#3fb39b", _MUTED]
 
 #: what each error origin means, and where to look
 EXPLAIN = {
@@ -188,7 +189,9 @@ def trace(
         sys.exit(1)
 
 
-def render_trace(answer: dict[str, Any], *, full_bodies: bool = False) -> Table:
+def render_trace(
+    answer: dict[str, Any], *, full_bodies: bool = False, more_hint: str = "-b for all"
+) -> Table:
     """The trace as a two-column grid: label, then what we know."""
     record, deadline = answer["record"], answer.get("deadline")
     grid = Table.grid(padding=(0, 3))
@@ -216,8 +219,8 @@ def render_trace(answer: dict[str, Any], *, full_bodies: bool = False) -> Table:
     grid.add_row("timeline", _timeline(record))
     grid.add_row("tokens", _tokens(record))
     grid.add_row("", "")
-    grid.add_row("request", _body(record, "request", full_bodies))
-    grid.add_row("response", _body(record, "response", full_bodies))
+    grid.add_row("request", _body(record, "request", full_bodies, more_hint))
+    grid.add_row("response", _body(record, "response", full_bodies, more_hint))
     logs = answer.get("logs") or []
     if logs:
         lines = Text()
@@ -275,13 +278,19 @@ def _chain(record: dict[str, Any]) -> Text | None:
     text.append(" → ", style=_DIM)
     if current:
         text.append(current, style=_INK)
-    elif previous and record["status"] is not None and not record["ok"]:
+    elif previous and record["status"] in (400, 404):
+        # refused because of the id it continues from; other failures (a
+        # timeout, a 500) say nothing about the chain
         text.append("broken", style=f"bold {_FAIL}")
         text.append(
             "  the adapter may not keep responses by the id it returns "
             "(previous_response_id, issue #9)",
             style=_MUTED,
         )
+    elif record["status"] is None:
+        text.append("waiting for the answer", style=_DIM)
+    elif not record["ok"]:
+        text.append("no id: the request failed", style=_DIM)
     else:
         text.append("no id returned", style=_WARN)
     return text
@@ -330,7 +339,7 @@ def _tokens(record: dict[str, Any]) -> Text:
     )
 
 
-def _body(record: dict[str, Any], which: str, full: bool) -> Text:
+def _body(record: dict[str, Any], which: str, full: bool, more_hint: str) -> Text:
     size = record.get(f"{which}_bytes")
     head = Text(f"{_size(size)}  ", style=_INK) if size else Text()
     body = record.get(f"{which}_body")
@@ -345,7 +354,7 @@ def _body(record: dict[str, Any], which: str, full: bool) -> Text:
     text = json.dumps(body, indent=2, ensure_ascii=False)
     lines = text.splitlines()
     if not full and len(lines) > 12:
-        lines = [*lines[:12], f"… {len(lines) - 12} more lines: -b for all"]
+        lines = [*lines[:12], f"… {len(lines) - 12} more lines: {more_hint}"]
     style = _FAIL if which == "response" and not record.get("ok", True) else _INK
     head.append("\n".join(lines), style=style)
     redacted = record.get("redacted")
