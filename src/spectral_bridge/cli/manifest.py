@@ -7,6 +7,8 @@ relay_url = "wss://bridge.spectral.principled.app/connect"
 [defaults]                 # optional, for every agent
 request_timeout = 600
 shutdown_grace = 8
+capture = "metadata"       # off | metadata | full (bodies, after redaction)
+redact = ["user_email", "api_key"]
 
 [agents.support-bot]
 key_env = "SB_KEY_SUPPORT" # the name of the variable holding the key, never the key
@@ -40,6 +42,7 @@ else:  # pragma: no cover - exercised on 3.10 only
     import tomli as tomllib  # ty: ignore[unresolved-import]
 
 from spectral_bridge.cli.adapters import ADAPTERS
+from spectral_bridge.cli.capture import DEFAULT_MODE, DEFAULT_TTL_HOURS, MODES
 from spectral_bridge.cli.defaults import SPECTRAL_RELAY_URL
 from spectral_bridge.client import (
     DEFAULT_MAX_WS_MESSAGE_BYTES,
@@ -50,7 +53,14 @@ from spectral_bridge.client import (
 DEFAULT_MANIFEST = "bridge.toml"
 _NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
 _TOP_KEYS = {"relay_url", "name", "insecure_relay", "defaults", "agents"}
-_TUNABLES = {"request_timeout", "shutdown_grace", "max_ws_message_bytes"}
+_TUNABLES = {
+    "request_timeout",
+    "shutdown_grace",
+    "max_ws_message_bytes",
+    "capture",
+    "redact",
+    "capture_ttl_hours",
+}
 _AGENT_KEYS = {"key_env", "adapter", "target", "port", "adapter_url"} | _TUNABLES
 
 
@@ -72,6 +82,11 @@ class AgentSpec:
     request_timeout: float = DEFAULT_REQUEST_TIMEOUT
     shutdown_grace: float = DEFAULT_SHUTDOWN_GRACE
     max_ws_message_bytes: int = DEFAULT_MAX_WS_MESSAGE_BYTES
+    #: what the capture store keeps: off, metadata (default) or full bodies
+    capture: str = DEFAULT_MODE
+    #: JSON keys replaced with [redacted] in captured bodies, at any depth
+    redact: frozenset[str] = frozenset()
+    capture_ttl_hours: float = DEFAULT_TTL_HOURS
 
     @property
     def spawned(self) -> bool:
@@ -185,6 +200,14 @@ def _agent(
     if not isinstance(max_bytes, int) or isinstance(max_bytes, bool) or max_bytes < 1:
         raise ManifestError(f"{where}: max_ws_message_bytes must be a positive integer")
 
+    capture = tunables.get("capture", DEFAULT_MODE)
+    if capture not in MODES:
+        raise ManifestError(f"{where}: capture must be one of {', '.join(MODES)}")
+    redact = tunables.get("redact", [])
+    if not isinstance(redact, list) or not all(isinstance(k, str) and k for k in redact):
+        raise ManifestError(f"{where}: redact must be a list of JSON keys")
+    ttl = _positive(tunables, "capture_ttl_hours", DEFAULT_TTL_HOURS, where)
+
     return AgentSpec(
         name=name,
         key_env=key_env,
@@ -196,6 +219,9 @@ def _agent(
         request_timeout=request_timeout,
         shutdown_grace=shutdown_grace,
         max_ws_message_bytes=max_bytes,
+        capture=capture,
+        redact=frozenset(k.lower() for k in redact),
+        capture_ttl_hours=ttl,
     )
 
 
