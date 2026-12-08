@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from click.testing import CliRunner
 
+import spectral_bridge.cli.adapters as adapters_mod
 import spectral_bridge.cli.main as main_mod
 from spectral_bridge.cli.adapters import (
     AdapterError,
@@ -131,7 +132,7 @@ class _FakeAdapter:
 
 
 async def test_exited_adapter_is_restarted(monkeypatch):
-    monkeypatch.setattr(main_mod, "ADAPTER_RESTART_BACKOFF", [0])
+    monkeypatch.setattr(adapters_mod, "ADAPTER_RESTART_BACKOFF", [0])
     adapter, client, gave_up = _FakeAdapter(exits=2), MagicMock(), []
     task = asyncio.create_task(main_mod._supervise_adapter(adapter, client, gave_up))
     for _ in range(50):
@@ -145,8 +146,8 @@ async def test_exited_adapter_is_restarted(monkeypatch):
 
 
 async def test_adapter_that_keeps_exiting_stops_the_bridge(monkeypatch):
-    monkeypatch.setattr(main_mod, "ADAPTER_RESTART_BACKOFF", [0])
-    monkeypatch.setattr(main_mod, "ADAPTER_MAX_RESTARTS", 2)
+    monkeypatch.setattr(adapters_mod, "ADAPTER_RESTART_BACKOFF", [0])
+    monkeypatch.setattr(adapters_mod, "ADAPTER_MAX_RESTARTS", 2)
     adapter, client, gave_up = _FakeAdapter(exits=100), MagicMock(), []
     await asyncio.wait_for(
         main_mod._supervise_adapter(adapter, client, gave_up), timeout=10
@@ -157,7 +158,7 @@ async def test_adapter_that_keeps_exiting_stops_the_bridge(monkeypatch):
 
 
 async def test_failed_restart_is_retried(monkeypatch):
-    monkeypatch.setattr(main_mod, "ADAPTER_RESTART_BACKOFF", [0])
+    monkeypatch.setattr(adapters_mod, "ADAPTER_RESTART_BACKOFF", [0])
     adapter, client, gave_up = _FakeAdapter(exits=1), MagicMock(), []
     calls = 0
     real_restart = adapter.restart
@@ -215,7 +216,7 @@ def test_start_relay_exits_0_after_a_shutdown(monkeypatch):
 async def test_killed_adapter_comes_back_on_its_port(monkeypatch):
     """End to end: a real adapter killed under the bridge is respawned on the
     same port and answers again with a new nonce."""
-    monkeypatch.setattr(main_mod, "ADAPTER_RESTART_BACKOFF", [0])
+    monkeypatch.setattr(adapters_mod, "ADAPTER_RESTART_BACKOFF", [0])
     adapter = SpawnedAdapter("pass-through", "http://target.test", 0)
     adapter.start()
     try:
