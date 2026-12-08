@@ -100,6 +100,18 @@ spectral-bridge logs -f rag-agent
 spectral-bridge down        # drain and stop
 ```
 
+`spectral-bridge drain rag-agent` lets one agent finish what is in flight and disconnect while the others keep running; `spectral-bridge restart rag-agent` reconnects it (and restarts its adapter if spawned).
+
+Before starting, or when something is off:
+
+```bash
+spectral-bridge doctor            # keys, relay (DNS, TCP, the real handshake), adapters, targets, timeouts
+spectral-bridge config show rag-agent   # every setting, and the line or default it comes from
+spectral-bridge config check      # exit 0 if the manifest can run, 2 if not
+```
+
+`doctor` names what failed and how to fix it, uses the running supervisor's view instead of opening a second connection with a key already in use, and exits `1` on a failure (`2` on warnings with `--strict`).
+
 One supervisor runs every agent. An agent that stops on its own (its key refused, say) stops alone, and `ps` says what to fix. Two agents on the same key or port are refused before anything connects. `ps`, `logs` and `down` reach the supervisor through a Unix socket that only you can open; nothing listens on the network. For scripts, `ps` and `up -d` exit with `0` when every agent is connected, `1` when one is not, and `3` when no supervisor is running; `--json` prints the full snapshot.
 
 ### Following one request
@@ -122,6 +134,17 @@ spectral-bridge send rag-agent "hello" --then "and again?"
 
 `trace` shows where a request failed and what that means, which timeout bound it, a timeline (adapter time and the target's `Server-Timing`), tokens, the bodies when captured, and the log lines of the client and the adapter that carry its id. `send` calls an agent's adapter directly, bypassing the relay, to tell an adapter problem from a relay one; `--responses` uses the Responses API and chains turns with `previous_response_id`. Each request reaches the adapter with an `X-Spectral-Request-Id` header, so your own logs can carry the same id. `trace` and `send` exit with `1` when the request failed.
 
+After a fix, send the failures again without starting a new evaluation:
+
+```bash
+spectral-bridge replay --last -e            # the newest failure, to its adapter
+spectral-bridge replay -e -n 50 --to rag-v2 # the 50 newest, to another agent
+spectral-bridge diff                        # the replay against the live answers
+spectral-bridge diff --request 3f9c         # one answer, line by line
+```
+
+`replay` needs the bodies (`capture = "full"`), talks to the adapter only, never through the relay, and marks each request with `X-Spectral-Replay: 1` so an agent with real side effects can skip them. A Responses turn is replayed after the turns it continues from, with `previous_response_id` remapped to the ids the adapter returns now. Each run is saved (`rpl_…`), so `diff` can compare it with the live answers or with another run: errors, latency, Server-Timing, tokens, and per request what was fixed, changed or newly broken.
+
 ### Watching a fleet live
 
 ```bash
@@ -129,7 +152,7 @@ pip install "spectral-bridge[cli]"   # adds Textual
 spectral-bridge monitor
 ```
 
-`monitor` opens a live view of a running `up`: every agent with its traffic over the last 24 minutes, latency and errors, then every request, newest first, in flight ones against their deadline. `enter` on a request opens its trace, `e` shows only failures, `/` filters (`agent:rag status>=500 origin:adapter_timeout`), `space` pauses the table. `enter` on an agent opens its own screen: errors by origin, where the time goes (from `Server-Timing`), a latency spectrogram, and its log lines. It only reads the control socket, so it can be opened and closed at any time without touching the fleet. `?` lists the keys.
+`monitor` opens a live view of a running `up`: every agent with its traffic over the last 24 minutes, latency and errors, then every request, newest first, in flight ones against their deadline. `enter` on a request opens its trace, `e` shows only failures, `/` filters (`agent:rag status>=500 origin:adapter_timeout`), `space` pauses the table. `R` replays the request under the cursor, `r` and `d` restart or drain an agent (after asking). `enter` on an agent opens its own screen: errors by origin, where the time goes (from `Server-Timing`), a latency spectrogram, and its log lines. It reads the control socket, so it can be opened and closed at any time; only `r` and `d` change anything, after asking. `?` lists the keys.
 
 ### From Python
 
