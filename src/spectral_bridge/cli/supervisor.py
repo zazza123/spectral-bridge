@@ -25,6 +25,8 @@ import os
 import signal
 import socket
 import statistics
+import sys
+import tempfile
 import time
 from collections import deque
 from dataclasses import asdict
@@ -62,7 +64,8 @@ def socket_dir() -> Path:
     runtime = os.environ.get("XDG_RUNTIME_DIR")
     if runtime:
         return Path(runtime) / "spectral-bridge"
-    return Path(f"/tmp/spectral-bridge-{os.getuid()}")
+    uid = os.getuid() if hasattr(os, "getuid") else os.getlogin()
+    return Path(tempfile.gettempdir()) / f"spectral-bridge-{uid}"
 
 
 def socket_path(name: str) -> Path:
@@ -353,6 +356,11 @@ class Supervisor:
     # ── control socket ───────────────────────────────────────────────────────
 
     async def _serve_control(self) -> None:
+        if sys.platform == "win32":
+            raise SupervisorError(
+                "up needs Unix sockets, which Windows does not have here: run "
+                "one `spectral-bridge start` per agent, or use WSL"
+            )
         path = self.socket_file
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(path.parent, 0o700)

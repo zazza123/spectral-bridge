@@ -292,3 +292,14 @@ def test_log_entry_names_agent_and_side():
 )
 def test_quantile(values, q, expected):
     assert _quantile(values, q) == pytest.approx(expected)
+
+
+async def test_up_explains_it_needs_unix_sockets_on_windows(monkeypatch, runtime_dir):
+    import spectral_bridge.cli.supervisor as supervisor_mod
+
+    monkeypatch.setattr(supervisor_mod.sys, "platform", "win32")
+    manifest = _manifest(
+        "ws://127.0.0.1:1", {"one": {"key_env": "K1", "adapter_url": "http://127.0.0.1:1"}}, {"K1": "k"}
+    )
+    with pytest.raises(SupervisorError, match="Unix sockets"):
+        await Supervisor(manifest).run()
