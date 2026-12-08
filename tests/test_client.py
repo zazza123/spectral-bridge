@@ -1936,3 +1936,21 @@ async def test_shutdown_after_run_returned_does_nothing(make_relay_server, adapt
     client.shutdown()
     assert client.state == State.CLOSED
     assert _states(events)[-1] == State.CLOSED
+
+
+async def test_bodies_are_kept_only_when_asked(roundtrip, adapter_url):
+    for capture in (False, True):
+        events: list = []
+        await roundtrip(
+            adapter_url,
+            ["req-1"],
+            body={"messages": [{"role": "user", "content": "secret"}]},
+            on_event=events.append,
+            capture_bodies=capture,
+        )
+        record = _finished(events, "req-1")
+        if capture:
+            assert record.request_body["messages"][0]["content"] == "secret"
+            assert record.response_body["choices"][0]["message"]["content"] == "ok"
+        else:
+            assert record.request_body is None and record.response_body is None

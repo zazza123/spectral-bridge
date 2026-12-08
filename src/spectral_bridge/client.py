@@ -129,14 +129,20 @@ class RelayClient:
         shutdown_grace: float = DEFAULT_SHUTDOWN_GRACE,
         on_event: EventHandler | None = None,
         name: str | None = None,
+        capture_bodies: bool = False,
     ) -> None:
         """``on_event``, if given, is called with each ``spectral_bridge.events``
         event, from the event loop running ``run()``: it must not block. An
         exception it raises is logged and does not affect the client.
 
         ``name``, if given, tells several clients in one process apart: each
-        logs under ``spectral_bridge.client.<name>``."""
+        logs under ``spectral_bridge.client.<name>``.
+
+        ``capture_bodies`` keeps the request and response bodies on each
+        ``RequestRecord`` (``request_body``, ``response_body``): off by
+        default, as they are the caller's data."""
         self.name = name
+        self._capture_bodies = capture_bodies
         self._log = logger.getChild(name) if name else logger
         if max_ws_message_bytes < 1:
             raise ValueError("max_ws_message_bytes must be at least 1")
@@ -522,6 +528,8 @@ class RelayClient:
             return
 
         record = _new_record(request_id, payload, size)
+        if self._capture_bodies:
+            record.request_body = payload.get("body")
         self._records[request_id] = record
         if self._drain_task is not None:
             # refused at once, so the caller can retry it elsewhere, or later
@@ -571,6 +579,8 @@ class RelayClient:
             record.error_origin = ErrorOrigin.FRAME_TOO_LARGE
         status = payload.get("status")
         record.status = status if isinstance(status, int) else None
+        if self._capture_bodies:
+            record.response_body = payload.get("body")
         if record.message is None and record.error_origin is not None:
             record.message = error_message(payload.get("body"))
         record.finished_at = time.time()

@@ -121,6 +121,9 @@ class RequestRecord:
     #: the adapter's ``Server-Timing`` header, name to milliseconds
     server_timing: dict[str, float] = field(default_factory=dict)
     acked: bool = False
+    #: the request and response bodies, only with ``capture_bodies=True``
+    request_body: Any = None
+    response_body: Any = None
 
     @property
     def ok(self) -> bool:
