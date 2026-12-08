@@ -1920,3 +1920,19 @@ def test_parse_server_timing(header, expected):
 )
 def test_usage_tokens(body, expected):
     assert usage_tokens(body) == expected
+
+
+async def test_shutdown_after_run_returned_does_nothing(make_relay_server, adapter_url):
+    """A client whose run() ended (here, key refused) stays closed: a later
+    shutdown() must not report it draining."""
+    events: list = []
+
+    async def relay(ws):
+        await ws.close(code=4001, reason="unauthorized")
+
+    url = await make_relay_server(relay)
+    client = _client(url, adapter_url, on_event=events.append)
+    await asyncio.wait_for(client.run(), timeout=5)
+    client.shutdown()
+    assert client.state == State.CLOSED
+    assert _states(events)[-1] == State.CLOSED

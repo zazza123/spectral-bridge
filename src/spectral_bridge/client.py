@@ -376,6 +376,9 @@ class RelayClient:
         New requests are refused meanwhile. Called again, it stops now,
         cancelling the requests in flight. Safe to call from a signal handler.
         """
+        if self._state == State.CLOSED:
+            # run() has returned already: there is nothing left to drain
+            return
         if self._drain_task is None:
             self._drain_task = asyncio.get_running_loop().create_task(self._drain())
             self._set_state(State.DRAINING)
