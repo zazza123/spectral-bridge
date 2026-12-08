@@ -75,6 +75,28 @@ docker run -d --restart always --read-only --cap-drop ALL \
 
 **Using another platform?** `spectral-bridge` works with any relay server that implements the [open protocol](https://github.com/Principled-Intelligence/spectral-bridge/blob/main/PROTOCOL.md). Point it at your platform's relay with `--relay-url wss://relay.example.com/connect` (or the `SPECTRAL_BRIDGE_RELAY_URL` environment variable; `RELAY_URL` in Docker).
 
+### From Python
+
+`RelayClient` can run inside your own process. Pass `on_event` to follow the connection and each request, without parsing log lines:
+
+```python
+from spectral_bridge import RelayClient
+from spectral_bridge.events import RequestFinished, StateChanged
+
+def on_event(event):
+    if isinstance(event, StateChanged):
+        print("relay:", event.state.value, event.detail or "")
+    elif isinstance(event, RequestFinished) and not event.record.ok:
+        r = event.record
+        print(f"{r.request_id} failed: {r.status} {r.error_origin.value} {r.message}")
+
+client = RelayClient(relay_url, api_key, "http://127.0.0.1:8000", on_event=on_event)
+await client.run()
+print("stopped:", client.close_reason)  # authentication, protocol_version, shutdown...
+```
+
+`client.state` and `client.in_flight` can also be read at any time. Each request's record carries its status, where it failed (`adapter_timeout`, `adapter_connect`, `target_timeout`...), its timings, and the token counts the adapter reported. See [`events.py`](src/spectral_bridge/events.py).
+
 ## Adapters
 
 An adapter is a thin translation layer that sits between `spectral-bridge` and your AI system. It serves `POST /v1/chat/completions` (Chat Completions API) and/or `POST /v1/responses` (Responses API), using standard OpenAI request and response shapes, or `POST /v1/spectrograph` (session events, see the protocol). An adapter can implement any of them; the relay client forwards each request to the endpoint it names.

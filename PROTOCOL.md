@@ -43,6 +43,16 @@ The relay client sends standard OpenAI chat completions requests:
 
 `model` is intentionally omitted. The OpenAI spec lists it as required, but many implementations treat it as optional.
 
+### Request headers
+
+Besides the headers of the request frame (§2.2), the relay client sends every request to the adapter with:
+
+```
+X-Spectral-Request-Id: <request_id>
+```
+
+the `request_id` of the request frame, so that the adapter's own logs and traces can be matched to the request on both sides of the relay. The client sets this header itself: a value of the same name in the request frame's headers is dropped. A W3C `traceparent` header in the request frame is passed on unchanged.
+
 ### Response Format
 
 The adapter must respond with a minimal OpenAI-compatible completion object:
@@ -60,7 +70,7 @@ The adapter must respond with a minimal OpenAI-compatible completion object:
 }
 ```
 
-Additional fields (`id`, `model`, `usage`, etc.) are optional and ignored by the relay client.
+Additional fields (`id`, `model`, `usage`, etc.) are optional, and passed through unchanged. The relay client reads `usage` (`prompt_tokens`/`completion_tokens`, or `input_tokens`/`output_tokens`) and a `Server-Timing` response header only to report them locally, never to change the response.
 
 ### Error Responses
 
@@ -75,6 +85,8 @@ On failure, the adapter should return a standard HTTP error status (`4xx` / `5xx
 ```
 
 The relay client will propagate the status code and body back to the relay server unchanged.
+
+An adapter that proxies another system may say where its error comes from in `error.type`: `target_timeout` (its target did not answer in time) or `target_connect` (its target could not be reached). The relay client reports these locally, so that a failure of the target is not mistaken for a failure of the adapter; other values are allowed and passed through.
 
 ### Concurrency
 
@@ -243,7 +255,15 @@ A frame is at most **16 MiB** (16,777,216 bytes). A larger one makes the receive
 
 #### Outbound: Error frame (client → server)
 
-If the client cannot forward the request to the local adapter (e.g. adapter is down), it should send an error response rather than leaving the request unanswered:
+If the client cannot get an answer from the local adapter, it should send an error response rather than leaving the request unanswered, with a status that says why:
+
+| Status | When | Reference client message |
+|---|---|---|
+| `503` | the adapter cannot be reached (connection refused, or connect timed out) | `adapter unavailable` |
+| `504` | the adapter accepted the request but did not answer within the client's request timeout | `adapter timed out after <n>s` |
+| `502` | the adapter dropped the connection mid-answer, or answered with a body that is not JSON | `adapter connection failed`, `adapter returned a body that is not json` |
+
+A timeout is not reported as `503`: an adapter that is down and one that is slow are fixed in different ways.
 
 ```json
 {
