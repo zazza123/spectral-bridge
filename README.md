@@ -102,6 +102,26 @@ spectral-bridge down        # drain and stop
 
 One supervisor runs every agent. An agent that stops on its own (its key refused, say) stops alone, and `ps` says what to fix. Two agents on the same key or port are refused before anything connects. `ps`, `logs` and `down` reach the supervisor through a Unix socket that only you can open; nothing listens on the network. For scripts, `ps` and `up -d` exit with `0` when every agent is connected, `1` when one is not, and `3` when no supervisor is running; `--json` prints the full snapshot.
 
+### Following one request
+
+The supervisor keeps a record of every request: in memory for the last 2,000 per agent, and on disk for 24 hours under `$XDG_STATE_HOME/spectral-bridge/` (files only you can read). By default it stores metadata only: path, status, where it failed, timings, token counts. To keep the bodies too while you debug, turn capture up for one agent and name the fields to blank out:
+
+```toml
+[agents.rag-agent]
+capture = "full"                  # off, metadata (default) or full
+redact  = ["api_key", "password"] # blanked at any depth, case-insensitive
+capture_ttl_hours = 6
+```
+
+```bash
+spectral-bridge requests -e         # recent failures, all agents
+spectral-bridge trace --last -e     # the latest failure, in full
+spectral-bridge trace 3f9c          # a request by id prefix
+spectral-bridge send rag-agent "hello" --then "and again?"
+```
+
+`trace` shows where a request failed and what that means, which timeout bound it, a timeline (adapter time and the target's `Server-Timing`), tokens, the bodies when captured, and the log lines of the client and the adapter that carry its id. `send` calls an agent's adapter directly, bypassing the relay, to tell an adapter problem from a relay one; `--responses` uses the Responses API and chains turns with `previous_response_id`. Each request reaches the adapter with an `X-Spectral-Request-Id` header, so your own logs can carry the same id. `trace` and `send` exit with `1` when the request failed.
+
 ### From Python
 
 `RelayClient` can run inside your own process. Pass `on_event` to follow the connection and each request, without parsing log lines:

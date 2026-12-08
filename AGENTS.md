@@ -30,6 +30,10 @@ src/spectral_bridge/     # Relay client SDK and CLI
     manifest.py          # bridge.toml
     supervisor.py        # `up`: many agents in one process, control socket
     fleet.py             # up, ps, logs, down
+    control.py           # client side of the control socket
+    capture.py           # capture store: request records on disk, redaction
+    debug.py             # requests, trace
+    send.py              # send: call an adapter directly
 adapters/                # Each adapter is self-contained (any language)
   pass-through/          # Proxy for local OpenAI-compatible endpoints
 PROTOCOL.md              # Relay protocol and adapter contract spec
