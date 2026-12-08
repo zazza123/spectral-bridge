@@ -26,6 +26,26 @@ from websockets.exceptions import (
     WebSocketException,
 )
 
+from spectral_bridge.events import (
+    CloseReason,
+    ErrorOrigin,
+    Event,
+    EventHandler,
+    RequestFinished,
+    RequestRecord,
+    RequestStarted,
+    ResponseAcked,
+    ResponseDropped,
+    State,
+    StateChanged,
+    error_message,
+    header_value,
+    origin_from_adapter_error,
+    parse_server_timing,
+    string_field,
+    usage_tokens,
+)
+
 logger = logging.getLogger("spectral_bridge.client")
 
 # the protocol version spoken with the relay (PROTOCOL.md §2.1): not negotiated,
@@ -47,6 +67,10 @@ ADAPTER_ALLOWED_PATHS = frozenset(
 )
 
 DEFAULT_MAX_WS_MESSAGE_BYTES = 16 * 1024 * 1024
+
+# sent to the adapter with every request, so its own logs and traces can be
+# matched to the relay's request (PROTOCOL.md, "Request headers")
+REQUEST_ID_HEADER = "X-Spectral-Request-Id"
 
 MAX_LOG_BODY_CHARS = 1024
 
@@ -84,7 +108,10 @@ def _headers_for_adapter(payload_headers: object) -> dict[str, str]:
     return {
         name: value
         for name, value in payload_headers.items()
-        if isinstance(name, str) and name.lower() not in _HOP_BY_HOP_HEADERS
+        if isinstance(name, str)
+        and name.lower() not in _HOP_BY_HOP_HEADERS
+        # set by the client itself, never taken from the relay
+        and name.lower() != REQUEST_ID_HEADER.lower()
     }
 
 
@@ -100,7 +127,11 @@ class RelayClient:
         max_ws_message_bytes: int = DEFAULT_MAX_WS_MESSAGE_BYTES,
         request_timeout: float = DEFAULT_REQUEST_TIMEOUT,
         shutdown_grace: float = DEFAULT_SHUTDOWN_GRACE,
+        on_event: EventHandler | None = None,
     ) -> None:
+        """``on_event``, if given, is called with each ``spectral_bridge.events``
+        event, from the event loop running ``run()``: it must not block. An
+        exception it raises is logged and does not affect the client."""
         if max_ws_message_bytes < 1:
             raise ValueError("max_ws_message_bytes must be at least 1")
         if request_timeout <= 0:
@@ -131,6 +162,12 @@ class RelayClient:
         self._stopped = asyncio.Event()
         # cuts a reconnect backoff short, when shutting down
         self._wakeup = asyncio.Event()
+        self._on_event = on_event
+        self._state = State.IDLE
+        self._close_reason: CloseReason | None = None
+        # request_id -> record, from the request frame until the relay acks the
+        # response or gives up on it
+        self._records: dict[str, RequestRecord] = {}
         self._validate_relay_url(insecure_relay)
         self._validate_adapter_url(insecure_adapter)
 
@@ -173,6 +210,45 @@ class RelayClient:
         except ValueError:
             return False
 
+    @property
+    def state(self) -> State:
+        """The connection to the relay: see ``spectral_bridge.events.State``."""
+        return self._state
+
+    @property
+    def close_reason(self) -> CloseReason | None:
+        """Why ``run()`` returned, once it has: ``None`` until then."""
+        return self._close_reason
+
+    @property
+    def in_flight(self) -> list[RequestRecord]:
+        """The requests waiting for the adapter, oldest first."""
+        return [record for record in self._records.values() if not record.done]
+
+    def _emit(self, event: Event) -> None:
+        if self._on_event is None:
+            return
+        try:
+            self._on_event(event)
+        except Exception:
+            logger.exception("event handler failed")
+
+    def _set_state(
+        self,
+        state: State,
+        detail: str | None = None,
+    ) -> None:
+        if state == self._state and state != State.RECONNECTING:
+            return
+        previous, self._state = self._state, state
+        close_reason = self._close_reason if state == State.CLOSED else None
+        self._emit(StateChanged(state, previous, close_reason, detail))
+
+    def _closing(self, reason: CloseReason) -> None:
+        """Record why ``run()`` is about to return."""
+        if self._close_reason is None:
+            self._close_reason = reason
+
     async def _cancel_inflight_handlers(self) -> None:
         if not self._tasks:
             return
@@ -187,10 +263,13 @@ class RelayClient:
             timeout=httpx.Timeout(self._request_timeout, connect=_CONNECT_TIMEOUT),
             follow_redirects=False,
         )
+        detail: str | None = None
         try:
             while True:
                 t0 = time.monotonic()
                 rotated = False
+                if self._drain_task is None:
+                    self._set_state(State.CONNECTING)
                 try:
                     await self._connect()
                     # clean close (server sent a close frame)
@@ -198,6 +277,8 @@ class RelayClient:
                 except ConnectionClosedError as exc:
                     if exc.rcvd is not None and exc.rcvd.code == 4001:
                         logger.error("authentication failed")
+                        self._closing(CloseReason.AUTHENTICATION)
+                        detail = "4001 authentication failed"
                         return
                     if exc.rcvd is not None and exc.rcvd.code == 4002:
                         logger.error(
@@ -206,6 +287,8 @@ class RelayClient:
                             PROTOCOL_VERSION,
                             exc.rcvd.reason,
                         )
+                        self._closing(CloseReason.PROTOCOL_VERSION)
+                        detail = f"4002 {exc.rcvd.reason}".strip()
                         return
                     rotated = exc.rcvd is not None and exc.rcvd.code == 4003
                     sent_1009 = exc.sent is not None and exc.sent.code == 1009
@@ -215,6 +298,8 @@ class RelayClient:
                             "relay frame exceeded max size (%d bytes)",
                             self._max_ws_message_bytes,
                         )
+                        self._closing(CloseReason.FRAME_TOO_LARGE)
+                        detail = "1009 frame too large"
                         return
                     reason = str(exc)
                 except _UnsupportedRelay as exc:
@@ -223,10 +308,14 @@ class RelayClient:
                         exc.version,
                         PROTOCOL_VERSION,
                     )
+                    self._closing(CloseReason.PROTOCOL_VERSION)
+                    detail = f"relay speaks protocol version {exc.version}"
                     return
                 except InvalidStatus as exc:
                     if exc.response.status_code in (401, 403):
                         logger.error("authentication failed")
+                        self._closing(CloseReason.AUTHENTICATION)
+                        detail = f"http {exc.response.status_code} at handshake"
                         return
                     reason = f"handshake rejected with http {exc.response.status_code}"
                 except (OSError, WebSocketException) as exc:
@@ -238,6 +327,7 @@ class RelayClient:
                 # rather than return), otherwise transient drops accumulate and
                 # the delay keeps escalating even between healthy sessions.
                 if self._stopped.is_set():
+                    self._closing(CloseReason.SHUTDOWN)
                     return
                 if time.monotonic() - t0 >= STABLE_CONNECTION_THRESHOLD:
                     attempt = 0
@@ -250,14 +340,29 @@ class RelayClient:
                     logger.warning(
                         "disconnected (%s), reconnecting in %ds", reason, delay
                     )
+                if self._drain_task is None:
+                    what = "relay rotated the connection" if rotated else reason
+                    self._set_state(
+                        State.RECONNECTING, f"{what}, reconnecting in {delay}s"
+                    )
                 if await self._sleep_unless_stopped(delay):
+                    self._closing(CloseReason.SHUTDOWN)
                     return
                 attempt += 1
+        except asyncio.CancelledError:
+            self._closing(CloseReason.CANCELLED)
+            raise
+        except BaseException as exc:
+            self._closing(CloseReason.ERROR)
+            detail = repr(exc)
+            raise
         finally:
             await self._cancel_inflight_handlers()
             if self._http is not None:
                 await self._http.aclose()
                 self._http = None
+            self._closing(CloseReason.SHUTDOWN)
+            self._set_state(State.CLOSED, detail)
 
     def shutdown(self) -> None:
         """Shut down gracefully: finish the requests in flight, then close.
@@ -267,6 +372,7 @@ class RelayClient:
         """
         if self._drain_task is None:
             self._drain_task = asyncio.get_running_loop().create_task(self._drain())
+            self._set_state(State.DRAINING)
             # if disconnected, reconnect now to deliver what's held
             self._wakeup.set()
             return
@@ -347,6 +453,8 @@ class RelayClient:
                 return
 
             self._ws = ws
+            if self._drain_task is None:
+                self._set_state(State.CONNECTED)
             try:
                 await self._resend_unacked(ws)
                 await self._listen(ws)
@@ -376,14 +484,22 @@ class RelayClient:
                 continue
 
             if msg_type == "request":
-                await self._on_request(ws, request_id, payload)
+                await self._on_request(ws, request_id, payload, len(raw))
             else:
-                self._unacked.pop(request_id, None)
+                if self._unacked.pop(request_id, None) is not None:
+                    record = self._records.pop(request_id, None)
+                    if record is not None:
+                        record.acked = True
+                        self._emit(ResponseAcked(record))
                 if not self._unacked:
                     self._all_acked.set()
 
     async def _on_request(
-        self, ws: ClientConnection, request_id: str, payload: dict[str, Any]
+        self,
+        ws: ClientConnection,
+        request_id: str,
+        payload: dict[str, Any],
+        size: int = 0,
     ) -> None:
         await _send(ws, {"type": "ack", "request_id": request_id})
 
@@ -396,29 +512,43 @@ class RelayClient:
             await _send(ws, self._unacked[request_id][1])
             return
 
+        record = _new_record(request_id, payload, size)
+        self._records[request_id] = record
         if self._drain_task is not None:
             # refused at once, so the caller can retry it elsewhere, or later
             logger.info("shutting down, refusing request %s", request_id)
-            await self._respond(request_id, _error_payload(503, "client shutting down"))
+            record.error_origin = ErrorOrigin.BRIDGE_REFUSED
+            await self._respond(
+                record, _error_payload(503, "client shutting down")
+            )
             return
 
-        task = asyncio.create_task(self._handle_request(request_id, payload))
+        task = asyncio.create_task(self._handle_request(record, payload))
         self._tasks[request_id] = task
         task.add_done_callback(lambda _: self._tasks.pop(request_id, None))
 
-    async def _handle_request(self, request_id: str, payload: dict[str, Any]) -> None:
+    async def _handle_request(
+        self, record: RequestRecord, payload: dict[str, Any]
+    ) -> None:
         # past this, the relay stops waiting for the response
         deadline = time.monotonic() + self._request_timeout
-        response = await self._call_adapter(request_id, payload)
-        await self._respond(request_id, response, deadline)
+        self._emit(RequestStarted(record))
+        try:
+            response = await self._call_adapter(record, payload)
+        except asyncio.CancelledError:
+            # cancelled by a shutdown that stopped waiting: never answered
+            self._records.pop(record.request_id, None)
+            raise
+        await self._respond(record, response, deadline)
 
     async def _respond(
         self,
-        request_id: str,
+        record: RequestRecord,
         payload: dict[str, Any],
         deadline: float | None = None,
     ) -> None:
         """Send a response, keeping it until the relay acks it."""
+        request_id = record.request_id
         if deadline is None:
             deadline = time.monotonic() + self._request_timeout
         frame = {"type": "response", "request_id": request_id, "payload": payload}
@@ -427,7 +557,15 @@ class RelayClient:
             logger.warning(
                 "response for %s too large to relay (%d bytes)", request_id, size
             )
-            frame["payload"] = _error_payload(502, "response too large to relay")
+            payload = _error_payload(502, "response too large to relay")
+            frame["payload"] = payload
+            record.error_origin = ErrorOrigin.FRAME_TOO_LARGE
+        status = payload.get("status")
+        record.status = status if isinstance(status, int) else None
+        if record.message is None and record.error_origin is not None:
+            record.message = error_message(payload.get("body"))
+        record.finished_at = time.time()
+        self._emit(RequestFinished(record))
         self._drop_expired_unacked()
         self._unacked[request_id] = (deadline, frame)
         ws = self._ws
@@ -441,6 +579,9 @@ class RelayClient:
             if now > deadline:
                 del self._unacked[request_id]
                 logger.warning("dropped response for %s, never acked", request_id)
+                record = self._records.pop(request_id, None)
+                if record is not None:
+                    self._emit(ResponseDropped(record))
 
     async def _resend_unacked(self, ws: ClientConnection) -> None:
         self._drop_expired_unacked()
@@ -453,21 +594,29 @@ class RelayClient:
             logger.info("resent %d unacked responses", resent)
 
     async def _call_adapter(
-        self, request_id: str, payload: dict[str, Any]
+        self, record: RequestRecord, payload: dict[str, Any]
     ) -> dict[str, Any]:
+        request_id = record.request_id
         body = payload.get("body", {})
         adapter_headers = _headers_for_adapter(payload.get("headers"))
+        adapter_headers[REQUEST_ID_HEADER] = request_id
         path = payload.get("path", ADAPTER_CHAT_PATH)
         if not isinstance(path, str) or path not in ADAPTER_ALLOWED_PATHS:
             logger.warning("rejected unknown adapter path %r", path)
+            record.error_origin = ErrorOrigin.BRIDGE_REFUSED
             return _error_payload(404, "unknown adapter path")
         url = f"{self.adapter_url}{path}"
 
+        t0 = time.monotonic()
         try:
-            resp = await self._http.post(url, json=body, headers=adapter_headers)
+            try:
+                resp = await self._http.post(url, json=body, headers=adapter_headers)
+            finally:
+                record.adapter_ms = (time.monotonic() - t0) * 1000
             response_body = resp.json()
         except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
             logger.warning("adapter unavailable (%r)", exc)
+            record.error_origin = ErrorOrigin.ADAPTER_CONNECT
             return _error_payload(503, "adapter unavailable")
         except httpx.TimeoutException as exc:
             # the adapter is there, but slower than request_timeout: not the
@@ -475,16 +624,39 @@ class RelayClient:
             logger.warning(
                 "adapter timed out after %gs (%r)", self._request_timeout, exc
             )
+            record.error_origin = ErrorOrigin.ADAPTER_TIMEOUT
             return _error_payload(
                 504, f"adapter timed out after {self._request_timeout:g}s"
             )
+        except httpx.TransportError as exc:
+            logger.warning("adapter connection failed (%r)", exc)
+            record.error_origin = ErrorOrigin.ADAPTER_CONNECT
+            return _error_payload(502, "adapter connection failed")
+        except ValueError:
+            # resp.json() on a body that is not JSON
+            logger.warning(
+                "adapter returned %d with a body that is not json for %s",
+                resp.status_code,
+                request_id,
+            )
+            record.response_bytes = len(resp.content)
+            record.error_origin = ErrorOrigin.ADAPTER_INVALID
+            return _error_payload(502, "adapter returned a body that is not json")
         except Exception:
             logger.exception("error handling request %s", request_id)
+            record.error_origin = ErrorOrigin.CLIENT_ERROR
             return _error_payload(500, "internal relay client error")
+
+        record.response_bytes = len(resp.content)
+        record.server_timing = parse_server_timing(resp.headers.get("server-timing"))
+        record.input_tokens, record.output_tokens = usage_tokens(response_body)
+        record.response_id = string_field(response_body, "id")
 
         # we forward as is, even if we have an error, but we log here
         # as well for visibility
         if resp.status_code >= 400:
+            record.error_origin = origin_from_adapter_error(response_body)
+            record.message = error_message(response_body)
             logger.warning(
                 "adapter returned %d for %s: %s",
                 resp.status_code,
@@ -505,6 +677,19 @@ class _UnsupportedRelay(Exception):
     def __init__(self, version: object) -> None:
         super().__init__(f"relay speaks protocol version {version}")
         self.version = version
+
+
+def _new_record(request_id: str, payload: dict[str, Any], size: int) -> RequestRecord:
+    path = payload.get("path", ADAPTER_CHAT_PATH)
+    body = payload.get("body")
+    return RequestRecord(
+        request_id=request_id,
+        path=path if isinstance(path, str) else repr(path),
+        started_at=time.time(),
+        request_bytes=size,
+        traceparent=header_value(payload.get("headers"), "traceparent"),
+        previous_response_id=string_field(body, "previous_response_id"),
+    )
 
 
 def _parse_frame(raw: str | bytes) -> dict[str, Any] | None:
