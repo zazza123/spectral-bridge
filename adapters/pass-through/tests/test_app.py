@@ -105,8 +105,27 @@ async def test_target_unreachable_does_not_leak_exception_detail(
     assert "connection refused" not in response.text
 
 
-async def test_target_timeout_returns_502(adapter_client, mock_target):
-    mock_target.post.side_effect = httpx.TimeoutException("timed out")
+async def test_target_timeout_returns_504(adapter_client, mock_target):
+    """A slow target is a 504 target_timeout: not a 502, which says the target
+    could not be reached at all."""
+    mock_target.post.side_effect = httpx.ReadTimeout("timed out")
+
+    response = await adapter_client.post(
+        "/v1/chat/completions",
+        json={"model": "test", "messages": []},
+    )
+
+    assert response.status_code == 504
+    assert response.json() == {
+        "error": {
+            "message": f"target timed out after {adapter_mod.DEFAULT_TARGET_TIMEOUT:g}s",
+            "type": "target_timeout",
+        }
+    }
+
+
+async def test_target_unreachable_names_its_origin(adapter_client, mock_target):
+    mock_target.post.side_effect = httpx.ConnectTimeout("connect timed out")
 
     response = await adapter_client.post(
         "/v1/chat/completions",
@@ -114,7 +133,7 @@ async def test_target_timeout_returns_502(adapter_client, mock_target):
     )
 
     assert response.status_code == 502
-    assert "error" in response.json()
+    assert response.json()["error"]["type"] == "target_connect"
 
 
 async def test_responses_forwards_body_to_target(adapter_client, mock_target):
@@ -183,13 +202,13 @@ async def test_responses_target_unreachable_returns_502(adapter_client, mock_tar
     assert "error" in response.json()
 
 
-async def test_responses_target_timeout_returns_502(adapter_client, mock_target):
-    mock_target.post.side_effect = httpx.TimeoutException("timed out")
+async def test_responses_target_timeout_returns_504(adapter_client, mock_target):
+    mock_target.post.side_effect = httpx.ReadTimeout("timed out")
 
     response = await adapter_client.post("/v1/responses", json={"input": "hi"})
 
-    assert response.status_code == 502
-    assert "error" in response.json()
+    assert response.status_code == 504
+    assert response.json()["error"]["type"] == "target_timeout"
 
 
 async def test_missing_target_url_raises_on_startup():
@@ -201,3 +220,35 @@ async def test_missing_target_url_raises_on_startup():
                 pass
     finally:
         adapter_mod.TARGET_URL = original
+
+
+async def test_target_timeout_defaults_under_the_client_timeout(adapter_client):
+    assert adapter_mod.app.state.target_timeout == 595.0
+
+
+@pytest.mark.parametrize("raw, expected", [("120", 120.0), ("0.5", 0.5)])
+async def test_target_timeout_from_env(monkeypatch, raw, expected):
+    monkeypatch.setattr(adapter_mod, "TARGET_URL", "http://fake-target.example.com")
+    monkeypatch.setattr(adapter_mod, "TARGET_TIMEOUT", raw)
+    async with adapter_mod.lifespan(adapter_mod.app):
+        assert adapter_mod.app.state.target_timeout == expected
+
+
+@pytest.mark.parametrize("raw", ["0", "-3", "soon"])
+async def test_bad_target_timeout_raises_on_startup(monkeypatch, raw):
+    monkeypatch.setattr(adapter_mod, "TARGET_URL", "http://fake-target.example.com")
+    monkeypatch.setattr(adapter_mod, "TARGET_TIMEOUT", raw)
+    with pytest.raises(RuntimeError, match="TARGET_TIMEOUT"):
+        async with adapter_mod.lifespan(adapter_mod.app):
+            pass
+
+
+async def test_health_has_no_nonce_unless_set(adapter_client):
+    response = await adapter_client.get("/health")
+    assert "nonce" not in response.json()
+
+
+async def test_health_echoes_the_spawn_nonce(adapter_client, monkeypatch):
+    monkeypatch.setattr(adapter_mod, "ADAPTER_NONCE", "abc123")
+    response = await adapter_client.get("/health")
+    assert response.json()["nonce"] == "abc123"
