@@ -24,7 +24,12 @@ See `PROTOCOL.md` for the full spec.
 ```
 src/spectral_bridge/     # Relay client SDK and CLI
   client.py              # WebSocket relay client
-  cli/                   # `spectral-bridge start` entrypoint
+  events.py              # what a RelayClient reports (state, requests)
+  cli/                   # `spectral-bridge` commands
+    adapters.py          # spawning and restarting built-in adapters
+    manifest.py          # bridge.toml
+    supervisor.py        # `up`: many agents in one process, control socket
+    fleet.py             # up, ps, logs, down
 adapters/                # Each adapter is self-contained (any language)
   pass-through/          # Proxy for local OpenAI-compatible endpoints
 PROTOCOL.md              # Relay protocol and adapter contract spec
