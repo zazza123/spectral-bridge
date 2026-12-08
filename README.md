@@ -77,6 +77,31 @@ docker run -d --restart always --read-only --cap-drop ALL \
 
 **Using another platform?** `spectral-bridge` works with any relay server that implements the [open protocol](https://github.com/Principled-Intelligence/spectral-bridge/blob/main/PROTOCOL.md). Point it at your platform's relay with `--relay-url wss://relay.example.com/connect` (or the `SPECTRAL_BRIDGE_RELAY_URL` environment variable; `RELAY_URL` in Docker).
 
+### Several agents
+
+To run several agents together, list them in a `bridge.toml`. Each agent names the environment variable that holds its key, never the key itself, so the file can be committed:
+
+```toml
+[agents.support-bot]
+key_env = "SB_KEY_SUPPORT"
+adapter = "pass-through"          # spawned and restarted for you
+target  = "http://10.0.0.12:8000" # a free port is picked unless you set port
+
+[agents.rag-agent]
+key_env     = "SB_KEY_RAG"
+adapter_url = "http://127.0.0.1:9100"  # an adapter you run yourself
+request_timeout = 300
+```
+
+```bash
+spectral-bridge up -d       # start them all in the background
+spectral-bridge ps          # one row per agent: state, traffic, p95, errors
+spectral-bridge logs -f rag-agent
+spectral-bridge down        # drain and stop
+```
+
+One supervisor runs every agent. An agent that stops on its own (its key refused, say) stops alone, and `ps` says what to fix. Two agents on the same key or port are refused before anything connects. `ps`, `logs` and `down` reach the supervisor through a Unix socket that only you can open; nothing listens on the network. For scripts, `ps` and `up -d` exit with `0` when every agent is connected, `1` when one is not, and `3` when no supervisor is running; `--json` prints the full snapshot.
+
 ### From Python
 
 `RelayClient` can run inside your own process. Pass `on_event` to follow the connection and each request, without parsing log lines:
