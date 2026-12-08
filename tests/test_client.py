@@ -69,6 +69,13 @@ def test_headers_for_adapter_mixed():
     assert result == {"content-type": "application/json", "x-request-id": "abc123"}
 
 
+def test_headers_for_adapter_drops_request_id_from_the_relay():
+    """X-Spectral-Request-Id is the client's to set: a relay-supplied one, in
+    any case, never reaches the adapter."""
+    headers = {"x-spectral-request-id": "spoofed", "X-Custom": "keep"}
+    assert _headers_for_adapter(headers) == {"X-Custom": "keep"}
+
+
 def test_headers_for_adapter_non_dict_input():
     assert _headers_for_adapter(None) == {}
     assert _headers_for_adapter("not-a-dict") == {}
