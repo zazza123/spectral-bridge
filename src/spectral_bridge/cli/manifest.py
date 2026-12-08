@@ -104,8 +104,16 @@ class Manifest:
     insecure_relay: bool = False
 
 
-def load(path: str | os.PathLike[str], env: dict[str, str] | None = None) -> Manifest:
-    """Read and check a manifest, resolving each agent's key from ``env``."""
+def load(
+    path: str | os.PathLike[str],
+    env: dict[str, str] | None = None,
+    *,
+    require_keys: bool = True,
+) -> Manifest:
+    """Read and check a manifest, resolving each agent's key from ``env``.
+
+    With ``require_keys=False`` (``config``, ``doctor``) an unset key is left
+    empty instead of refused, so the rest of the file can still be checked."""
     path = Path(path)
     env = dict(os.environ) if env is None else env
     try:
@@ -116,10 +124,20 @@ def load(path: str | os.PathLike[str], env: dict[str, str] | None = None) -> Man
         ) from None
     except tomllib.TOMLDecodeError as exc:
         raise ManifestError(f"{path}: {exc}") from None
-    return parse(raw, path, env)
+    return parse(raw, path, env, require_keys=require_keys)
 
 
-def parse(raw: dict[str, Any], path: Path, env: dict[str, str]) -> Manifest:
+def read_raw(path: str | os.PathLike[str]) -> dict[str, Any]:
+    """The manifest as TOML, unchecked."""
+    try:
+        return tomllib.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise ManifestError(f"{path}: {exc}") from None
+
+
+def parse(
+    raw: dict[str, Any], path: Path, env: dict[str, str], *, require_keys: bool = True
+) -> Manifest:
     _no_unknown(raw, _TOP_KEYS, "the top level")
     name = raw.get("name", "default")
     if not isinstance(name, str) or not _NAME.match(name):
@@ -140,7 +158,7 @@ def parse(raw: dict[str, Any], path: Path, env: dict[str, str]) -> Manifest:
         raise ManifestError("no agents: add at least one [agents.<name>] table")
 
     agents = [
-        _agent(agent_name, table, defaults, env)
+        _agent(agent_name, table, defaults, env, require_keys)
         for agent_name, table in agents_raw.items()
     ]
     _no_shared(agents)
@@ -154,7 +172,11 @@ def parse(raw: dict[str, Any], path: Path, env: dict[str, str]) -> Manifest:
 
 
 def _agent(
-    name: str, table: Any, defaults: dict[str, Any], env: dict[str, str]
+    name: str,
+    table: Any,
+    defaults: dict[str, Any],
+    env: dict[str, str],
+    require_keys: bool = True,
 ) -> AgentSpec:
     where = f"[agents.{name}]"
     if not _NAME.match(name):
@@ -167,7 +189,7 @@ def _agent(
     if not isinstance(key_env, str) or not key_env:
         raise ManifestError(f"{where}: set key_env to the variable holding its key")
     api_key = env.get(key_env, "").strip()
-    if not api_key:
+    if not api_key and require_keys:
         raise ManifestError(f"{where}: {key_env} is not set")
 
     adapter, adapter_url = table.get("adapter"), table.get("adapter_url")
@@ -247,7 +269,7 @@ def _no_shared(agents: list[AgentSpec]) -> None:
     by_key: dict[str, str] = {}
     by_port: dict[int, str] = {}
     for agent in agents:
-        other = by_key.setdefault(agent.api_key, agent.name)
+        other = by_key.setdefault(agent.api_key, agent.name) if agent.api_key else agent.name
         if other != agent.name:
             raise ManifestError(
                 f"agents {other} and {agent.name} use the same key: the relay "
