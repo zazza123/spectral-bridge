@@ -388,4 +388,40 @@ def down(fleet: str, timeout: float) -> None:
     )
 
 
-__all__ = ["down", "logs", "ps", "socket_dir", "up"]
+# ── drain, restart ────────────────────────────────────────────────────────────
+
+
+def _agent_command(fleet: str, cmd: str, agent: str) -> dict[str, Any]:
+    try:
+        answer = control.call(socket_path(fleet), {"cmd": cmd, "agent": agent})
+    except (control.Unreachable, OSError) as exc:
+        raise _unreachable(fleet) from exc
+    if not answer.get("ok"):
+        raise click.ClickException(answer.get("error") or f"{cmd} refused")
+    return answer
+
+
+@click.command()
+@click.argument("agent")
+@name_option
+def drain(fleet: str, agent: str) -> None:
+    """Let one agent finish what is in flight, then disconnect it.
+
+    The others keep running; `restart AGENT` reconnects it."""
+    answer = _agent_command(fleet, "drain", agent)
+    click.echo(f"{agent}: draining, {answer['in_flight']} in flight")
+
+
+@click.command()
+@click.argument("agent")
+@name_option
+def restart(fleet: str, agent: str) -> None:
+    """Drain one agent, restart its adapter if spawned, and reconnect it.
+
+    Also starts an agent that was drained or had stopped."""
+    answer = _agent_command(fleet, "restart", agent)
+    waiting = f", after {answer['in_flight']} in flight" if answer["in_flight"] else ""
+    click.echo(f"{agent}: restarting{waiting}")
+
+
+__all__ = ["down", "drain", "logs", "ps", "restart", "socket_dir", "up"]
