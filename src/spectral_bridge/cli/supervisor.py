@@ -12,6 +12,8 @@ newline-delimited JSON: one request line, then one or more answer lines.
   one line per log entry, then, when following, each new one;
 - ``{"cmd": "requests", ...}`` and ``{"cmd": "trace", "id": ...}``: recent
   requests, and everything about one (see ``debug``);
+- ``{"cmd": "conversation", "id": ...}`` → the trace of every turn of the
+  conversation that request belongs to, oldest first;
 - ``{"cmd": "drain", "agent": NAME}`` → the agent finishes what is in flight,
   then disconnects; the others keep running;
 - ``{"cmd": "restart", "agent": NAME}`` → drain, restart its adapter if
@@ -552,6 +554,8 @@ class Supervisor:
                 await _send(writer, self.requests(request))
             elif cmd == "trace":
                 await _send(writer, await asyncio.to_thread(self.trace, request))
+            elif cmd == "conversation":
+                await _send(writer, await asyncio.to_thread(self.conversation, request))
             elif cmd in ("drain", "restart"):
                 name = str(request.get("agent") or "")
                 await _send(writer, self.drain(name) if cmd == "drain" else self.restart(name))
@@ -665,19 +669,27 @@ class Supervisor:
                 "error": f"{len(matches)} requests start with {prefix}: give more of the id",
                 "ids": sorted(matches),
             }
-        (rid, row), = matches.items()
+        (_, row), = matches.items()
+        answer = self._describe(row)
+        if row.get("previous_response_id"):
+            answer["chain"] = self._chain(row)
+        return answer
+
+    def _describe(self, row: dict[str, Any]) -> dict[str, Any]:
+        """What ``trace`` answers about a record."""
+        rid = row["request_id"]
         agent = self.agents.get(row.get("agent", ""))
         row.setdefault("capture", agent.spec.capture if agent else "off")
         # the adapter tags its lines with the first 8 characters of the id:
         # trust that tag only when no other request of the agent shares them
         short = rid[:8]
-        known = [r.request_id for r in agent.records] if agent else []
+        known = [r.request_id for r in list(agent.records)] if agent else []
         if agent and agent.client:
             known += [r.request_id for r in agent.client.in_flight]
         ambiguous = any(other != rid and other.startswith(short) for other in known)
         logs = [
             e
-            for e in self.logs
+            for e in list(self.logs)
             if e["agent"] == row.get("agent")
             and (rid in e["message"] or (not ambiguous and short in e["message"]))
         ]
@@ -685,8 +697,36 @@ class Supervisor:
             "ok": True,
             "record": row,
             "deadline": agent.deadline() if agent else None,
-            "chain": self._chain(row) if row.get("previous_response_id") else [],
+            "chain": [],
             "logs": logs[-50:],
+        }
+
+    def conversation(self, request: dict[str, Any], limit: int = 200) -> dict[str, Any]:
+        """Every known turn of the conversation a request belongs to."""
+        asked = self.trace(request)
+        if not asked["ok"]:
+            return asked
+        row = asked["record"]
+        wanted, name = row.get("conversation"), row.get("agent") or ""
+        rows = {row["request_id"]: row}
+        if wanted:
+            agent = self.agents.get(name)
+            live = agent.client.in_flight if agent and agent.client else []
+            for record in [*live, *(list(agent.records) if agent else [])]:
+                if record.conversation == wanted and record.request_id not in rows:
+                    rows[record.request_id] = {**record_to_dict(record), "agent": name}
+            for entry in self.store.entries([name]):
+                if entry.get("conversation") != wanted:
+                    continue
+                known = rows.setdefault(entry["request_id"], entry)
+                for key in ("request_body", "response_body", "redacted", "capture"):
+                    if known.get(key) is None and key in entry:
+                        known[key] = entry[key]
+        turns = sorted(rows.values(), key=lambda r: r["started_at"])[-limit:]
+        return {
+            "ok": True,
+            "asked": row["request_id"],
+            "turns": [asked if r is row else self._describe(r) for r in turns],
         }
 
     def _chain(self, row: dict[str, Any], limit: int = 50) -> list[dict[str, Any]]:

@@ -25,6 +25,7 @@ See `PROTOCOL.md` for the full spec.
 src/spectral_bridge/     # Relay client SDK and CLI
   client.py              # WebSocket relay client
   events.py              # what a RelayClient reports (state, requests)
+  conversations.py       # which requests are turns of the same conversation
   cli/                   # `spectral-bridge` commands
     adapters.py          # spawning and restarting built-in adapters
     manifest.py          # bridge.toml

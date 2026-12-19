@@ -105,6 +105,11 @@ class RequestRecord:
     #: continues from, and the id the adapter answered with
     previous_response_id: str | None = None
     response_id: str | None = None
+    #: the conversation this request is a turn of (see ``conversations``): the
+    #: Spectrograph ``conversation_id``, else the request id of its first known
+    #: turn. ``turn`` is 1-based, and None when the earlier turns are unknown
+    conversation: str | None = None
+    turn: int | None = None
 
     status: int | None = None
     error_origin: ErrorOrigin | None = None

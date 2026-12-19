@@ -11,6 +11,7 @@ import pytest
 from click.testing import CliRunner
 
 from spectral_bridge.cli import control
+from spectral_bridge.cli.capture import record_to_dict
 from spectral_bridge.cli.main import cli
 from spectral_bridge.cli.manifest import parse
 from spectral_bridge.cli.supervisor import (
@@ -20,6 +21,7 @@ from spectral_bridge.cli.supervisor import (
     log_entry,
     socket_path,
 )
+from spectral_bridge.events import RequestRecord
 
 CONNECTED = json.dumps({"type": "connected", "protocol": 2})
 REQUEST = {
@@ -563,3 +565,29 @@ async def test_trace_does_not_take_another_requests_short_log_tag(runtime_dir):
     answer = supervisor.trace({"id": "abcdefgh-unique"})
     assert [e["message"] for e in answer["logs"]] == ["[abcdefgh] target returned 500"]
     supervisor.store.close()
+
+
+def test_conversation_gathers_turns_from_memory_and_the_store(runtime_dir):
+    spec = {"one": {"key_env": "K1", "adapter_url": "http://127.0.0.1:1", "capture": "full"}}
+    supervisor = Supervisor(_manifest("ws://127.0.0.1:1", spec, {"K1": "good"}))
+    agent = supervisor.agents["one"]
+
+    def turn(n, conversation="c-1", started=None):
+        record = RequestRecord(f"{conversation}-turn{n}", "/v1/chat/completions", started or 1000.0 + n)
+        record.conversation, record.turn, record.status, record.finished_at = conversation, n, 200, 1001.0 + n
+        return record
+
+    def store(record, text):
+        entry = {**record_to_dict(record), "agent": "one", "capture": "full", "request_body": {"input": text}}
+        supervisor.store._append("one", entry)
+
+    store(turn(1), "first")  # only on disk: forgotten by memory
+    store(turn(2), "second")
+    agent.records.extend([turn(2), turn(3), turn(1, "c-2")])
+
+    answer = supervisor.conversation({"id": "c-1-turn3"})
+    assert answer["asked"] == "c-1-turn3"
+    records = [t["record"] for t in answer["turns"]]
+    assert [r["turn"] for r in records] == [1, 2, 3]
+    assert [(r["request_body"] or {}).get("input") for r in records] == ["first", "second", None]
+    assert supervisor.conversation({"id": "nope"})["ok"] is False
