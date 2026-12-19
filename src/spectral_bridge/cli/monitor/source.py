@@ -26,6 +26,8 @@ class Source(Protocol):
 
     def trace(self, request_id: str) -> dict[str, Any]: ...
 
+    def conversation(self, request_id: str) -> dict[str, Any]: ...
+
     def agent_command(self, cmd: str, agent: str) -> dict[str, Any]: ...
 
     def replay(self, request_id: str) -> dict[str, Any]: ...
@@ -65,6 +67,16 @@ class SocketSource:
 
     def trace(self, request_id: str) -> dict[str, Any]:
         return self._call({"cmd": "trace", "id": request_id})
+
+    def conversation(self, request_id: str) -> dict[str, Any]:
+        """The traces of every turn of the conversation this request is in."""
+        try:
+            return self._call({"cmd": "conversation", "id": request_id})
+        except SourceError as exc:
+            if "unknown command" not in str(exc):
+                raise
+            # an `up` started before this command existed
+            return {"asked": request_id, "turns": [self.trace(request_id)]}
 
     def agent_command(self, cmd: str, agent: str) -> dict[str, Any]:
         """``drain`` or ``restart`` one agent."""

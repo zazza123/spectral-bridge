@@ -5,19 +5,26 @@ Three screens, all fed by a ``Source`` polled from a worker thread:
 - overview: Boo and the title, fleet tiles, one row per agent, and the
   requests of every agent, newest first;
 - agent: one agent's settings and deadline, errors by origin, where the time
-  went, requests in flight against their deadline, a latency spectrogram,
-  its requests and its log lines;
-- trace: everything known about one request (the same view as ``trace``).
+  went, a latency spectrogram, its requests and its log lines;
+- trace: a whole conversation, turn by turn, and everything known about the
+  selected turn (the same view as ``trace``).
+
+A requests table lists requests, or conversations (``c``): the bridge links
+the requests that are turns of the same one (``spectral_bridge.conversations``).
 """
 
 from __future__ import annotations
 
+import ast
+import json
+import re
 import statistics
 import threading
 import time
 from collections import Counter, deque
 from typing import Any
 
+from rich.console import Group
 from rich.table import Table
 from rich.text import Text
 from textual import work
@@ -26,12 +33,13 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen, Screen
 from textual.theme import Theme
-from textual.widgets import DataTable, Footer, Input, RichLog, Static
+from textual.widgets import DataTable, Footer, Input, Static
 
 from spectral_bridge.cli.adapters import target_timeout_for
 from spectral_bridge.cli.debug import EXPLAIN, render_trace
 from spectral_bridge.cli.fleet import _STATE_STYLE, _duration, _last_error, _ms
 from spectral_bridge.cli.monitor.source import Source, SourceError
+from spectral_bridge.cli.monitor.transcript import before, speech, turn_view
 from spectral_bridge.cli.visuals import (
     ACCENT,
     ACCENT_DEEP,
@@ -206,37 +214,82 @@ def tokens_text(row: dict[str, Any]) -> Text:
     return Text(f"{row.get('input_tokens') or 0}→{row.get('output_tokens') or 0}", style=INK)
 
 
-def log_text(entry: dict[str, Any], show_agent: bool = True) -> Text:
+def level_color(entry: dict[str, Any]) -> str:
     level = entry.get("level", "INFO")
-    style = RED if level in ("ERROR", "CRITICAL") else AMBER if level == "WARNING" else INK
-    text = Text(time.strftime("%H:%M:%S ", time.localtime(entry["ts"])), style=DIM)
-    if show_agent:
-        text.append(f"{(entry.get('agent') or 'supervisor'):<14}", style=ICE)
-    source = entry.get("source") or ""
-    if source and source != "supervisor":
-        text.append(f"{source:<8}", style=MUTED)
-    text.append(entry["message"], style=style)
+    return RED if level in ("ERROR", "CRITICAL") else AMBER if level == "WARNING" else INK
+
+
+def log_matches(entry: dict[str, Any], query: str) -> bool:
+    """``source:adapter level:warning timeout``: every word must hold; a bare
+    word is looked for anywhere in the message."""
+    for word in query.lower().split():
+        key, _, value = word.partition(":")
+        if key in ("source", "level") and value:
+            if not str(entry.get(key) or "").lower().startswith(value):
+                return False
+        elif word not in entry["message"].lower():
+            return False
+    return True
+
+
+def request_of(entry: dict[str, Any], ids: dict[str, str]) -> str | None:
+    """The request a log line mentions. ``ids`` maps each known request id, and
+    its first 8 characters as adapters write it, to the whole id."""
+    for word in re.findall(r"[\w-]{8,}", entry["message"]):
+        if word in ids:
+            return ids[word]
+    return None
+
+
+def readable(message: str) -> str:
+    """A log message with the object it ends with, if any, on its own lines."""
+    start = message.find("{")
+    if start < 0:
+        return message
+    for parse in (json.loads, ast.literal_eval):  # the bridge logs JSON, adapters may log a repr
+        try:
+            value = parse(message[start:])
+        except (ValueError, SyntaxError, MemoryError, RecursionError):
+            continue
+        return f"{message[:start].rstrip()}\n\n{json.dumps(value, indent=2, ensure_ascii=False, default=str)}"
+    return message
+
+
+def failed(row: dict[str, Any]) -> bool:
+    return row["status"] is not None and not row["ok"]
+
+
+def conversations_of(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Rows grouped by conversation, the last active first: ``turns`` holds
+    each one's rows, oldest first."""
+    groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for row in rows:
+        # rows of an older `up` have no conversation: each is its own
+        groups.setdefault((row.get("agent", ""), row.get("conversation") or row["request_id"]), []).append(row)
+    found = [
+        {"agent": agent, "conversation": name, "turns": sorted(turns, key=lambda r: r["started_at"])}
+        for (agent, name), turns in groups.items()
+    ]
+    found.sort(key=lambda c: c["turns"][-1]["started_at"], reverse=True)
+    return found
+
+
+def turns_bar(turns: list[dict[str, Any]], width: int) -> Text:
+    """One block per turn, as long as its latency; red when it failed."""
+    if 2 * len(turns) > width:
+        turns = turns[-(width // 2) :]
+    now = time.time()
+    ms = [total_ms(r) if r.get("finished_at") else (now - r["started_at"]) * 1000 for r in turns]
+    room = width - 2 * len(turns) + 1  # a cell each at least, and the gaps
+    scale = room / max(sum(m or 0.0 for m in ms), 1.0)
+    text = Text()
+    for i, (row, m) in enumerate(zip(turns, ms)):
+        color = ICE if row["status"] is None else RED if failed(row) else ACCENT
+        text.append((" " if i else "") + "▬" * (1 + int((m or 0.0) * scale)), style=color)
     return text
 
 
 # ── shared widgets ────────────────────────────────────────────────────────────
-
-
-def requests_title(table: "RequestsTable") -> Text:
-    """The title of a requests box: counts, filter, pause."""
-    text = Text("requests", style=f"bold {INK}")
-    text.append(" · newest first · ", style=DIM)
-    text.append(f"{len(table.shown):,}", style=INK)
-    if len(table.shown) != table.seen:
-        text.append(f" of {table.seen:,}", style=DIM)
-    if table.errors_only:
-        text.append(" · errors only", style=f"bold {RED}")
-    if table.filter_text:
-        text.append(" · / ", style=DIM)
-        text.append(table.filter_text, style=f"bold {ICE}")
-    if table.paused:
-        text.append(" · ❚❚ paused", style=f"bold {AMBER}")
-    return text
 
 
 class FittedTable(DataTable):
@@ -288,14 +341,83 @@ class FittedTable(DataTable):
         self.add_row(*(cells[k] for k in self.widths), key=key)
 
 
-class RequestsTable(FittedTable):
-    BINDINGS = [Binding("enter", "select_cursor", "trace")]
+class BrowseTable(FittedTable):
+    """Rows to look through, newest first: filter, only errors, pause. The
+    cursor stays on its row when new ones arrive."""
+
+    NOUN = ""
+    ONLY = "errors only"
+    MAX_ROWS = 200
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(cursor_type="row", cursor_foreground_priority="renderable", **kwargs)
+        self.errors_only = False
+        self.filter_text = ""
+        self.paused = False
+        self.shown: list[dict[str, Any]] = []
+        self.seen = 0
+
+    def key_of(self, item: dict[str, Any]) -> str:
+        raise NotImplementedError
+
+    def fill(self, items: list[dict[str, Any]], seen: int) -> None:
+        """Show ``items``, what is left of ``seen`` after the filters."""
+        current, top = self.selected(), self.scroll_offset.y
+        at_top = self.cursor_row <= 0
+        self.seen = seen
+        self.shown = list({self.key_of(item): item for item in items}.values())[: self.MAX_ROWS]
+        self.clear()
+        for item in self.shown:
+            self.add_cells(self.cells(item), key=self.key_of(item))
+        if current is not None and not at_top:
+            keys = [self.key_of(item) for item in self.shown]
+            if self.key_of(current) in keys:
+                self.move_cursor(row=keys.index(self.key_of(current)), animate=False, scroll=False)
+                self.scroll_to(y=top, animate=False)
+        self.show_title()
+
+    def cells(self, item: dict[str, Any]) -> dict[str, Text]:
+        raise NotImplementedError
+
+    def selected(self) -> dict[str, Any] | None:
+        if not self.shown or self.cursor_row < 0:
+            return None
+        return self.shown[min(self.cursor_row, len(self.shown) - 1)]
+
+    def facts(self) -> Text:
+        """What else the title says."""
+        return Text()
+
+    def show_title(self) -> None:
+        if self.parent is None:
+            return
+        text = Text(self.NOUN, style=f"bold {INK}")
+        text.append(" · newest first · ", style=DIM)
+        text.append(f"{len(self.shown):,}", style=INK)
+        if len(self.shown) != self.seen:
+            text.append(f" of {self.seen:,}", style=DIM)
+        text.append_text(self.facts())
+        if self.errors_only:
+            text.append(f" · {self.ONLY}", style=f"bold {RED}")
+        if self.filter_text:
+            text.append(" · / ", style=DIM)
+            text.append(self.filter_text, style=f"bold {ICE}")
+        if self.paused:
+            text.append(" · ❚❚ paused", style=f"bold {AMBER}")
+        self.parent.border_title = text
+
+
+class RequestsTable(BrowseTable):
+    """Requests, or the conversations they are turns of (``grouped``)."""
+
+    BINDINGS = [Binding("enter", "select_cursor", "open")]
     STRETCH = "where"
-    OPTIONAL = ("tokens", "path")
+    OPTIONAL = ("tokens", "path", "turn")
     COLUMNS = [
         ("time", "time", 8),
         ("agent", "agent", 14),
         ("id", "request", 10),
+        ("turn", "turn", 4),
         ("path", "endpoint", 16),
         ("status", "status", 6),
         ("origin", "origin", 16),
@@ -304,14 +426,28 @@ class RequestsTable(FittedTable):
         ("where", "time split", 22),
     ]
 
+    GROUPED = [
+        ("time", "started", 8),
+        ("agent", "agent", 14),
+        ("id", "conversation", 12),
+        ("turn", "turns", 5),
+        ("status", "status", 6),
+        ("origin", "origin", 16),
+        ("latency", "slowest", 14),
+        ("tokens", "tok in→out", 10),
+        ("where", "per turn", 22),
+    ]
+
     def __init__(self, only: str | None = None, **kwargs: Any) -> None:
-        super().__init__(cursor_type="row", cursor_foreground_priority="renderable", **kwargs)
+        super().__init__(**kwargs)
         self.only = only
-        self.errors_only = False
-        self.filter_text = ""
-        self.paused = False
-        self.shown: list[dict[str, Any]] = []
-        self.seen = 0
+        self.grouped = False
+        self.in_flight = 0
+        self.deadlines: dict[str, float] = {}
+
+    @property
+    def NOUN(self) -> str:  # type: ignore[override]
+        return "conversations" if self.grouped else "requests"
 
     def wanted(self) -> dict[str, int]:
         widths = super().wanted()
@@ -319,41 +455,38 @@ class RequestsTable(FittedTable):
             del widths["agent"]
         return widths
 
+    def toggle_grouped(self) -> None:
+        self.grouped = not self.grouped
+        self.COLUMNS = self.GROUPED if self.grouped else type(self).COLUMNS
+        self.shown, self.widths = [], {}
+        self.paused = False
+        self.on_resize()
+
+    def facts(self) -> Text:
+        return Text(f" · {self.in_flight} in flight", style=ICE) if self.in_flight else Text()
+
     def show(self, rows: list[dict[str, Any]], deadlines: dict[str, float]) -> None:
-        if not self.widths:
-            return  # not laid out yet
-        if self.paused:
+        if not self.widths or self.paused:
+            return  # not laid out yet, or being read
+        self.deadlines = deadlines
+        self.in_flight = sum(r["status"] is None for r in rows)
+        keep = [r for r in rows if (not self.errors_only or failed(r)) and matches(r, self.filter_text)]
+        if not self.grouped:
+            self.fill(keep, len(rows))
             return
-        self.seen = len(rows)
-        keep = [
-            r
-            for r in rows
-            if (not self.errors_only or (r["status"] is not None and not r["ok"]))
-            and matches(r, self.filter_text)
-        ]
-        self.shown = keep[:200]
-        current = self.selected()
-        self.clear()
-        used: set[str] = set()
-        for row in self.shown:
-            key = row_key(row)
-            if key in used:
-                continue
-            used.add(key)
-            self.add_cells(self._cells(row, deadlines.get(row.get("agent", ""), 600.0)), key=key)
-        if current is not None:
-            for i, row in enumerate(self.shown):
-                if row_key(row) == row_key(current):
-                    self.move_cursor(row=i, animate=False, scroll=False)
-                    break
-        self.show_title()
+        kept = {row_key(r) for r in keep}
+        groups = conversations_of(rows)
+        self.fill([g for g in groups if any(row_key(r) in kept for r in g["turns"])], len(groups))
 
-    def show_title(self) -> None:
-        if self.parent is not None:
-            self.parent.border_title = requests_title(self)
+    def key_of(self, item: dict[str, Any]) -> str:
+        return f"{item['agent']}/{item['conversation']}" if "turns" in item else row_key(item)
 
-    def _cells(self, row: dict[str, Any], deadline: float) -> dict[str, Text]:
+    def cells(self, item: dict[str, Any]) -> dict[str, Text]:
+        return self._conversation_cells(item) if "turns" in item else self._request_cells(item)
+
+    def _request_cells(self, row: dict[str, Any]) -> dict[str, Text]:
         total = total_ms(row)
+        deadline = self.deadlines.get(row.get("agent", ""), 600.0)
         if total is None:
             age = time.time() - row["started_at"]
             latency = Text(f"{_ms(age * 1000):>6}", style=AMBER if age > deadline / 2 else ICE)
@@ -364,6 +497,7 @@ class RequestsTable(FittedTable):
             "time": Text(time.strftime("%H:%M:%S", time.localtime(row["started_at"])), style=DIM),
             "agent": Text(row.get("agent", ""), style=ICE),
             "id": Text(row["request_id"][:8], style=f"bold {INK}"),
+            "turn": Text(f"{row.get('turn') or '-':>4}", style=MUTED),
             "path": Text(row["path"].removeprefix("/v1/"), style=MUTED),
             "status": status_text(row),
             "origin": origin_text(row),
@@ -372,20 +506,105 @@ class RequestsTable(FittedTable):
             "where": where_bar(row, self.widths["where"], deadline),
         }
 
-    def selected(self) -> dict[str, Any] | None:
-        if not self.shown or self.cursor_row < 0:
-            return None
-        return self.shown[min(self.cursor_row, len(self.shown) - 1)]
+    def _conversation_cells(self, group: dict[str, Any]) -> dict[str, Text]:
+        turns = group["turns"]
+        # in flight first, then the last failure, then the last answer
+        telling = next((r for r in turns if r["status"] is None), None) or next(
+            (r for r in reversed(turns) if failed(r)), turns[-1]
+        )
+        times = [ms for ms in map(total_ms, turns) if ms is not None]
+        tokens = {
+            key: sum(r.get(key) or 0 for r in turns) if any(r.get(key) is not None for r in turns) else None
+            for key in ("input_tokens", "output_tokens")
+        }
+        # the first turns may be older than the rows we have
+        count = max(len(turns), *(r.get("turn") or 0 for r in turns))
+        return {
+            "time": Text(time.strftime("%H:%M:%S", time.localtime(turns[0]["started_at"])), style=DIM),
+            "agent": Text(group["agent"], style=ICE),
+            "id": Text(group["conversation"][:8], style=f"bold {INK}"),
+            "turn": Text(f"{count:>5}", style=INK),
+            "status": status_text(telling),
+            "origin": origin_text(telling),
+            "latency": Text(f"{_ms(max(times)):>6}" if times else f"{'-':>6}", style=INK),
+            "tokens": tokens_text(tokens),
+            "where": turns_bar(turns, self.widths["where"]),
+        }
+
+    def selected_request(self) -> dict[str, Any] | None:
+        """The row under the cursor; of a conversation, its last failed turn,
+        else its first."""
+        item = self.selected()
+        if item is None or "turns" not in item:
+            return item
+        return next((r for r in reversed(item["turns"]) if failed(r)), item["turns"][0])
+
+
+class LogsTable(BrowseTable):
+    """Log lines, one per row; ``enter`` opens the whole of one."""
+
+    BINDINGS = [Binding("enter", "select_cursor", "open")]
+    NOUN = "logs"
+    ONLY = "warnings and errors only"
+    MAX_ROWS = 500
+    STRETCH = "message"
+    MIN_STRETCH = 30
+    OPTIONAL = ("level", "id")
+    COLUMNS = [
+        ("time", "time", 8),
+        ("level", "level", 8),
+        ("source", "from", 8),
+        ("id", "request", 10),
+        ("message", "message", 60),
+    ]
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.ids: dict[str, str] = {}
+
+    def show(self, entries: list[dict[str, Any]], ids: dict[str, str]) -> None:
+        """``entries`` oldest first, as they were logged."""
+        if not self.widths or self.paused:
+            return
+        self.ids = ids
+        keep = [
+            e
+            for e in reversed(entries)
+            if (not self.errors_only or level_color(e) != INK) and log_matches(e, self.filter_text)
+        ]
+        self.fill(keep, len(entries))
+
+    def key_of(self, item: dict[str, Any]) -> str:
+        return f"{item['ts']}/{item.get('source')}/{item['message']}"
+
+    def cells(self, item: dict[str, Any]) -> dict[str, Text]:
+        request = request_of(item, self.ids)
+        color = level_color(item)
+        width = self.widths["message"]
+        message = " ".join(item["message"].split())
+        if len(message) > width:
+            message = f"{message[: width - 1]}…"
+        return {
+            "time": Text(time.strftime("%H:%M:%S", time.localtime(item["ts"])), style=DIM),
+            "level": Text(str(item.get("level", "INFO")).lower(), style=DIM if color == INK else color),
+            "source": Text(item.get("source") or "-", style=MUTED),
+            "id": Text(request[:8], style=f"bold {INK}") if request else Text("-", style=DIM),
+            "message": Text(message, style=color),
+        }
 
 
 class FilterInput(Input):
-    """Shown by ``/``: narrows the requests table as you type."""
+    """Shown by ``/``: narrows the table it is above as you type."""
 
     BINDINGS = [Binding("escape", "close", "close filter")]
 
+    @property
+    def table(self) -> BrowseTable:
+        return self.parent.query_one(BrowseTable)
+
     def action_close(self) -> None:
         self.display = False
-        self.screen.query_one(RequestsTable).focus()
+        self.table.focus()
 
 
 class RequestsScreen(Screen):
@@ -397,7 +616,8 @@ class RequestsScreen(Screen):
         Binding("e", "errors", "errors"),
         Binding("slash", "filter", "filter"),
         Binding("space", "pause", "pause"),
-        Binding("b", "body", "bodies"),
+        Binding("c", "conversations", "chats"),
+        Binding("b", "body", "bodies", show=False),
         Binding("R", "replay", "replay"),
         Binding("question_mark", "help", "keys"),
         Binding("q", "app.quit", "quit"),
@@ -410,6 +630,15 @@ class RequestsScreen(Screen):
     def requests_table(self) -> RequestsTable:
         return self.query_one(RequestsTable)
 
+    def active_table(self) -> BrowseTable:
+        """The table ``e``, ``/`` and space act on."""
+        focused = self.focused
+        return focused if isinstance(focused, BrowseTable) else self.requests_table()
+
+    def action_conversations(self) -> None:
+        self.requests_table().toggle_grouped()
+        self.requests_table().focus()
+
     def on_screen_resume(self) -> None:
         self.app.refresh_now()  # shown, or back from a trace: fresh data now
 
@@ -418,7 +647,7 @@ class RequestsScreen(Screen):
         self.requests_table().show(rows, deadlines)
 
     def open_trace(self, full: bool = False) -> None:
-        row = self.requests_table().selected()
+        row = self.requests_table().selected_request()
         if row is not None:
             self.app.push_screen(TraceScreen(row["request_id"], full_bodies=full))
 
@@ -430,32 +659,32 @@ class RequestsScreen(Screen):
             self.open_trace()
 
     def action_errors(self) -> None:
-        table = self.requests_table()
+        table = self.active_table()
         table.errors_only = not table.errors_only
         self.app.refresh_now()
 
     def action_pause(self) -> None:
-        table = self.requests_table()
+        table = self.active_table()
         table.paused = not table.paused
         table.show_title()
 
     def action_filter(self) -> None:
-        box = self.query_one(FilterInput)
+        box = self.active_table().parent.query_one(FilterInput)
         box.display = True
         box.focus()
 
     def on_input_changed(self, event: Input.Changed) -> None:
-        self.requests_table().filter_text = event.value.strip()
+        event.input.table.filter_text = event.value.strip()
         self.app.refresh_now()
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
-        self.requests_table().focus()
+        event.input.table.focus()
 
     def action_help(self) -> None:
         self.app.push_screen(HelpScreen())
 
     def action_replay(self) -> None:
-        row = self.requests_table().selected()
+        row = self.requests_table().selected_request()
         if row is None:
             return
         if row["status"] is None:
@@ -649,7 +878,7 @@ class AgentsTable(FittedTable):
 
 class Overview(RequestsScreen):
     BINDINGS = [
-        Binding("tab", "app.focus_next", "switch table"),
+        Binding("tab", "app.focus_next", "next"),
         Binding("r", "restart", "restart"),
         Binding("d", "drain", "drain"),
     ]
@@ -696,7 +925,7 @@ class AgentHeader(Static):
 
     def show(self, agent: dict[str, Any] | None, name: str, mode: str) -> None:
         self.frame += 1
-        info = Text("\n")
+        info = Text("\n", no_wrap=True, overflow="ellipsis")
         info.append(name, style=f"bold {BRIGHT}")
         if agent is None:
             info.append("   not in this fleet any more", style=RED)
@@ -792,48 +1021,6 @@ class Breakdown(Static):
         self.update(text)
 
 
-class InFlightTable(FittedTable):
-    COLUMNS = [
-        ("id", "request", 10),
-        ("path", "endpoint", 16),
-        ("size", "body", 8),
-        ("age", "age · towards the deadline", 34),
-    ]
-    STRETCH = "age"
-    MIN_STRETCH = 30
-    OPTIONAL = ("size", "path")
-
-    def __init__(self, **kwargs: Any) -> None:
-        super().__init__(cursor_type="none", **kwargs)
-        # nothing to select here: tab goes from the requests to the logs
-        self.can_focus = False
-
-    def show(self, rows: list[dict[str, Any]], deadline: float) -> None:
-        if not self.widths:
-            return  # not laid out yet
-        self.clear()
-        now = time.time()
-        live = sorted((r for r in rows if r["status"] is None), key=lambda r: r["started_at"])
-        for row in live[:20]:
-            age = now - row["started_at"]
-            frac = min(age / deadline, 1.0)
-            color = RED if frac > 0.8 else AMBER if frac > 0.5 else ICE
-            line = bar(frac, max(10, self.widths["age"] - 18), color)
-            line.append(f" {_ms(age * 1000):>6} / {deadline:g}s", style=INK)
-            self.add_cells({
-                "id": Text(row["request_id"][:8], style=ICE),
-                "path": Text(row["path"].removeprefix("/v1/"), style=INK),
-                "size": Text(_size(row.get("request_bytes")), style=MUTED),
-                "age": line,
-            })
-
-
-def _size(value: int | None) -> str:
-    if not value:
-        return "-"
-    return f"{value} B" if value < 1024 else f"{value / 1024:.1f} KB"
-
-
 class Spectro(Static):
     """Latency over time, as wide as the screen: one column is 10 seconds."""
 
@@ -862,9 +1049,12 @@ class Spectro(Static):
 
 class AgentScreen(RequestsScreen):
     BINDINGS = [
-        Binding("escape", "app.pop_screen", "back"),
+        Binding("tab", "app.focus_next", "next"),
+        Binding("z", "zoom", "zoom"),
+        Binding("q", "app.quit", "quit", show=False),  # esc is the way out here
         Binding("r", "restart", "restart"),
         Binding("d", "drain", "drain"),
+        Binding("escape", "back", "back"),
     ]
     limit = 2000
 
@@ -875,33 +1065,52 @@ class AgentScreen(RequestsScreen):
         super().__init__()
         self.agent_name = name
         self.agents = [name]
+        self.rows: list[dict[str, Any]] = []
 
     def compose(self) -> ComposeResult:
-        yield AgentHeader(id="agent-header")
-        with Horizontal(id="agent-body"):
+        with Horizontal(id="agent-top"):
+            yield AgentHeader(id="agent-header")
             yield Breakdown(id="breakdown")
-            yield InFlightTable(id="inflight")
         yield Spectro(id="spectro")
-        with Horizontal(id="agent-bottom"):
-            with Vertical(id="agent-requests"):
-                yield FilterInput(placeholder="status>=400 origin:adapter_timeout path:responses id", id="filter")
-                yield RequestsTable(only=self.agent_name, id="agent-req")
-            yield RichLog(id="agent-log", markup=False, highlight=False, wrap=True, min_width=1, max_lines=500)
+        with Vertical(id="agent-requests"):
+            yield FilterInput(placeholder="status>=400 origin:adapter_timeout path:responses id", id="filter")
+            yield RequestsTable(only=self.agent_name, id="agent-req")
+        with Vertical(id="agent-logs"):
+            yield FilterInput(placeholder="source:adapter level:warning any words", id="log-filter")
+            yield LogsTable(id="agent-log")
         yield Footer(show_command_palette=False)
 
     def on_mount(self) -> None:
-        self.query_one("#inflight").border_title = "in flight"
-        self.query_one("#agent-log").border_title = "logs"
-        self.query_one(FilterInput).display = False
-        log = self.query_one(RichLog)
-        for entry in self.app.logs:
-            if entry.get("agent") == self.agent_name:
-                log.write(log_text(entry, show_agent=False))
+        for box in self.query(FilterInput):
+            box.display = False
         self.requests_table().focus()
 
-    def add_log(self, entry: dict[str, Any]) -> None:
-        if entry.get("agent") == self.agent_name:
-            self.query_one(RichLog).write(log_text(entry, show_agent=False))
+    def action_zoom(self) -> None:
+        """Give the whole screen to the focused table, or share it again."""
+        zoomed = self.active_table().parent
+        on = self.query_one("#agent-top").display
+        for box in self.children:
+            if not isinstance(box, Footer):
+                box.display = box is zoomed or not on
+
+    def action_back(self) -> None:
+        if not self.query_one("#agent-top").display:
+            self.action_zoom()
+        else:
+            self.app.pop_screen()
+
+    def show_logs(self) -> None:
+        ids: dict[str, str] = {}
+        for row in self.rows:
+            ids[row["request_id"]] = ids[row["request_id"][:8]] = row["request_id"]
+        mine = [e for e in self.app.logs if e.get("agent") == self.agent_name]
+        self.query_one(LogsTable).show(mine, ids)
+
+    def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
+        # Textual also calls RequestsScreen's handler, which opens traces
+        table = event.data_table
+        if isinstance(table, LogsTable) and table.selected() is not None:
+            self.app.push_screen(LogScreen(list(table.shown), table.cursor_row, table.ids))
 
     def show_data(self, snapshot: dict[str, Any] | None, rows: list[dict[str, Any]]) -> None:
         agent = next(
@@ -910,59 +1119,151 @@ class AgentScreen(RequestsScreen):
         self.query_one(AgentHeader).show(agent, self.agent_name, self.app.mode)
         mine = [dict(r, agent=self.agent_name) for r in rows if r.get("agent", self.agent_name) == self.agent_name]
         self.query_one(Breakdown).show(mine, float(agent["window_s"]) if agent else 300.0)
-        self.query_one(InFlightTable).show(mine, deadline_s(agent))
         self.query_one(Spectro).show(mine)
         super().show_data(snapshot, mine)
+        self.rows = mine
+        self.show_logs()
 
 
 # ── trace and help ────────────────────────────────────────────────────────────
 
 
+class Turn(Static):
+    """One turn of the transcript; a click selects it."""
+
+    def __init__(self, index: int, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, classes="turn", **kwargs)
+        self.index = index
+
+    def on_click(self) -> None:
+        self.screen.select(self.index)
+
+
 class TraceScreen(Screen):
+    """A whole conversation, and everything about the selected turn of it."""
+
     BINDINGS = [
-        Binding("escape", "app.pop_screen", "back"),
-        Binding("b", "bodies", "all of the bodies"),
+        # before the boxes' own left and right, which would scroll them
+        Binding("left", "turn(-1)", "previous turn", priority=True),
+        Binding("right", "turn(1)", "next turn", priority=True),
+        Binding("tab", "app.focus_next", "conversation/turn"),
+        Binding("b", "bodies", "JSON bodies"),
+        Binding("R", "replay", "replay"),
         Binding("r", "reload", "reload"),
+        Binding("escape", "app.pop_screen", "back"),
         Binding("q", "app.quit", "quit"),
     ]
+    #: a conversation that was active this recently may go on: keep asking
+    LIVE_S = 60.0
 
     def __init__(self, request_id: str, full_bodies: bool = False) -> None:
         super().__init__()
         self.request_id = request_id
         self.full_bodies = full_bodies
-        self.answer: dict[str, Any] | None = None
+        self.turns: list[dict[str, Any]] = []
 
     def compose(self) -> ComposeResult:
+        with VerticalScroll(id="talk-box"):
+            yield Static(Text("asking the supervisor…", style=DIM), id="talk-wait")
         with VerticalScroll(id="trace-box"):
-            yield Static(Text("asking the supervisor…", style=DIM), id="trace")
+            yield Static(id="trace")
         yield Footer(show_command_palette=False)
 
     def on_mount(self) -> None:
-        box = self.query_one("#trace-box")
-        box.border_title = f"trace {self.request_id[:8]}"
+        self.query_one("#talk-box").border_title = "conversation"
+        self.query_one("#trace-box").border_title = f"request {self.request_id[:8]}"
+        self.query_one("#trace-box").focus()
         self.load()
+        self.set_interval(2.0, self.reload_if_live)
+
+    def reload_if_live(self) -> None:
+        if self.turns and self.is_current:
+            last = self.turns[-1]["record"]
+            if last["status"] is None or time.time() - (last.get("finished_at") or 0) < self.LIVE_S:
+                self.load()
 
     @work(thread=True, exclusive=True, group="trace")
     def load(self) -> None:
         try:
-            answer: dict[str, Any] | str = self.app.source.trace(self.request_id)
+            answer: dict[str, Any] | str = self.app.source.conversation(self.request_id)
         except SourceError as exc:
             answer = str(exc)
         self.app.call_from_thread(self._show, answer)
 
-    def _show(self, answer: dict[str, Any] | str) -> None:
-        if isinstance(answer, str):
-            self.query_one("#trace", Static).update(Text(answer, style=RED))
+    async def _show(self, answer: dict[str, Any] | str) -> None:
+        if not self.is_mounted:
             return
-        self.answer = answer
+        if isinstance(answer, str):
+            if not self.turns:  # else keep what was read before
+                self.query_one("#talk-wait", Static).update(Text(answer, style=RED))
+            return
+        if answer["turns"] == self.turns:
+            return
+        self.turns = answer["turns"]
+        self.request_id = answer["asked"]
+        box = self.query_one("#talk-box")
+        await box.remove_children()
+        await box.mount(*self._transcript())
         self.render_answer()
 
+    def _transcript(self) -> list[Static]:
+        records = [t["record"] for t in self.turns]
+        found: list[Static] = []
+        first = records[0]
+        if first.get("turn") != 1 and first.get("conversation"):
+            # its first turns are not known any more: what they said may still be
+            # in the history that a Chat Completions request repeats
+            history = before(first)
+            note = Text("earlier turns, from the history of the next request" if history
+                        else "the earlier turns are not in memory or in the capture store", style=f"italic {DIM}")
+            found.append(Static(Group(note, speech(history, faded=True)), classes="earlier"))
+        ended = None
+        for i, record in enumerate(records):
+            pause = record["started_at"] - ended if ended else None
+            found.append(Turn(i, turn_view(record, self.number(i), pause)))
+            ended = record.get("finished_at")
+        return found
+
+    def number(self, index: int) -> int:
+        return self.turns[index]["record"].get("turn") or index + 1
+
+    @property
+    def index(self) -> int:
+        ids = [t["record"]["request_id"] for t in self.turns]
+        return ids.index(self.request_id) if self.request_id in ids else 0
+
+    def select(self, index: int) -> None:
+        if 0 <= index < len(self.turns):
+            self.request_id = self.turns[index]["record"]["request_id"]
+            self.render_answer()
+            self.query_one("#trace-box").scroll_home(animate=False)
+
+    def action_turn(self, step: int) -> None:
+        self.select(self.index + step)
+
     def render_answer(self) -> None:
-        if self.answer is None:
+        if not self.turns:
             return
+        answer = self.turns[self.index]
+        record = answer["record"]
         self.query_one("#trace", Static).update(
-            render_trace(self.answer, full_bodies=self.full_bodies, more_hint="b for all")
+            render_trace(answer, full_bodies=self.full_bodies, more_hint="b shows it", body_lines=0)
         )
+        self.query_one("#trace-box").border_title = Text.assemble(
+            (f"turn {self.number(self.index)}", f"bold {INK}"), (f" · request {record['request_id'][:8]}", DIM)
+        )
+        bad = sum(failed(t["record"]) for t in self.turns)
+        title = Text("conversation", style=f"bold {INK}")
+        title.append(f" · {record.get('agent', '')}", style=ICE)
+        title.append(f" · {len(self.turns)} turn{'s' if len(self.turns) > 1 else ''}", style=INK)
+        if bad:
+            title.append(f" · {bad} failed", style=f"bold {RED}")
+        self.query_one("#talk-box").border_title = title
+        for turn in self.query(Turn):
+            chosen = turn.index == self.index
+            turn.set_class(chosen, "-selected")
+            if chosen:
+                self.call_after_refresh(turn.scroll_visible, animate=False)
 
     def action_bodies(self) -> None:
         self.full_bodies = not self.full_bodies
@@ -970,6 +1271,66 @@ class TraceScreen(Screen):
 
     def action_reload(self) -> None:
         self.load()
+
+    def action_replay(self) -> None:
+        if not self.turns:
+            return
+        if self.turns[self.index]["record"]["status"] is None:
+            self.notify("still in flight: replay it once it has an answer", severity="warning")
+            return
+        self.app.push_screen(ReplayScreen(self.request_id))
+
+
+class LogScreen(ModalScreen):
+    """One log line in full, and the way to the request it is about."""
+
+    BINDINGS = [
+        Binding("enter", "request", "its request"),
+        Binding("left", "step(1)", "older", priority=True),
+        Binding("right", "step(-1)", "newer", priority=True),
+        Binding("escape", "app.pop_screen", "close"),
+    ]
+
+    def __init__(self, entries: list[dict[str, Any]], index: int, ids: dict[str, str]) -> None:
+        super().__init__()
+        self.entries, self.index, self.ids = entries, index, ids
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(id="log-box"):
+            yield Static(id="log-entry")
+        yield Footer(show_command_palette=False)
+
+    def on_mount(self) -> None:
+        self.show_entry()
+
+    def show_entry(self) -> None:
+        entry = self.entries[self.index]
+        request = request_of(entry, self.ids)
+        millis = f"{entry['ts'] % 1:.3f}"[1:]
+        text = Text()
+        for label, value, color in (
+            ("time", time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(entry["ts"])) + millis, INK),
+            ("level", str(entry.get("level", "INFO")).lower(), level_color(entry)),
+            ("from", entry.get("source") or "-", INK),
+            ("request", request or "none mentioned", ICE if request else DIM),
+        ):
+            text.append(f"{label:<10}", style=DIM)
+            text.append(f"{value}\n", style=color)
+        text.append(f"\n{readable(entry['message'])}", style=level_color(entry))
+        self.query_one("#log-entry", Static).update(text)
+        self.query_one("#log-box").border_title = f"log line {self.index + 1} of {len(self.entries)}"
+
+    def action_step(self, step: int) -> None:
+        if 0 <= self.index + step < len(self.entries):
+            self.index += step
+            self.show_entry()
+
+    def action_request(self) -> None:
+        request = request_of(self.entries[self.index], self.ids)
+        if request is None:
+            self.notify("this line mentions no request")
+        else:
+            self.app.switch_screen(TraceScreen(request))
 
 
 class ReplayScreen(ModalScreen):
@@ -1062,22 +1423,29 @@ class ConfirmAgentCommand(ModalScreen):
 
 
 HELP = [
-    ("everywhere", [("q", "quit"), ("?", "these keys"), ("esc", "back")]),
-    ("requests", [
-        ("enter", "trace the request under the cursor"),
-        ("b", "trace it with whole bodies (capture = \"full\")"),
-        ("e", "only failed requests"),
-        ("/", "filter: agent:NAME status>=400 origin:ORIGIN path:responses ID"),
+    ("everywhere", [("q", "quit"), ("?", "these keys"), ("esc", "back"), ("tab", "next box")]),
+    ("requests and logs", [
+        ("enter", "open the request, conversation or log line under the cursor"),
+        ("c", "list conversations instead of requests, and back"),
+        ("e", "only failures (logs: warnings and errors)"),
+        ("/", "requests: agent:NAME status>=400 origin:ORIGIN path:responses ID"),
+        ("", "logs: source:adapter level:warning any words"),
         ("space", "pause the table to read it"),
+        ("b", "open the request with its JSON bodies (capture = \"full\")"),
         ("R", "replay it to the adapter (needs capture = \"full\")"),
     ]),
     ("agents", [
-        ("tab", "move between agents and requests"),
         ("enter on an agent", "its own screen"),
+        ("z", "there: the focused table on the whole screen, and back"),
         ("r", "restart the agent (asks first)"),
         ("d", "drain the agent: finish, then disconnect (asks first)"),
     ]),
-    ("trace", [("b", "all of the bodies"), ("r", "ask again")]),
+    ("a conversation", [
+        ("← →", "previous and next turn"),
+        ("b", "the JSON bodies of the turn"),
+        ("R", "replay the turn, after the ones before it"),
+        ("r", "ask again"),
+    ]),
 ]
 
 
@@ -1104,7 +1472,7 @@ CSS = """
 Screen { background: $background; }
 #banner { height: 10; padding: 1 2 0 2; }
 #tiles { height: 4; padding: 1 4 0 4; }
-#agents, #requests-box, #breakdown, #inflight, #spectro, #agent-requests, #agent-log {
+#agents, #requests-box, #breakdown, #spectro, #agent-requests, #agent-logs {
     border: round $panel-lighten-1; background: $surface; border-title-color: $text;
 }
 #agents { height: auto; max-height: 12; margin: 1 2 0 2; }
@@ -1113,16 +1481,23 @@ FilterInput { height: 1; border: none; margin: 0 1; background: $panel; padding:
 DataTable { background: $surface; scrollbar-size: 0 1; }
 DataTable > .datatable--cursor { background: $panel; }
 DataTable > .datatable--header { background: $surface; }
-#agent-header { height: 10; padding: 1 2 0 2; }
-/* the agent screen: three rows with the same left and right edges */
-#agent-body { height: 11; margin: 0 2; }
-#breakdown { width: 1fr; height: 100%; padding: 0 1; margin-right: 1; }
-#inflight { width: 1fr; height: 100%; }
+/* the agent screen: boxes with the same left and right edges, the tables below
+   each other so that both have the whole width */
+#agent-top { height: 11; margin: 0 2; }
+#agent-header { width: 1fr; height: 100%; padding: 1 1 0 0; }
+#breakdown { width: 1fr; height: 100%; padding: 0 1; }
 #spectro { height: 10; margin: 0 2; padding: 0 1; }
-#agent-bottom { height: 1fr; margin: 0 2; }
-#agent-requests { width: 5fr; height: 100%; margin-right: 1; }
-#agent-log { width: 2fr; height: 100%; padding: 0 1; scrollbar-size: 1 1; }
-#trace-box { margin: 1 2; padding: 1 2; border: round $panel-lighten-1; background: $surface; border-title-color: $text; }
+#agent-requests { height: 3fr; margin: 0 2; }
+#agent-logs { height: 2fr; margin: 0 2; }
+#agent-requests:focus-within, #agent-logs:focus-within,
+#talk-box:focus, #trace-box:focus { border: round $accent-darken-1; }
+#talk-box, #trace-box, #log-box { border: round $panel-lighten-1; background: $surface; border-title-color: $text; scrollbar-size: 1 1; }
+#talk-box { height: auto; max-height: 55%; margin: 1 2 0 2; padding: 0 1; }
+#trace-box { height: 1fr; margin: 0 2; padding: 1 2; }
+.turn, .earlier { height: auto; padding: 0 1; margin-bottom: 1; border-left: blank; }
+.turn.-selected { background: $panel; border-left: outer $accent; }
+LogScreen { align: center middle; background: $background 60%; }
+#log-box { width: 80%; max-width: 140; height: auto; max-height: 80%; padding: 1 2; border: round $accent; }
 HelpScreen, ReplayScreen, ConfirmAgentCommand { align: center middle; background: $background 60%; }
 #modal { width: auto; max-width: 100; height: auto; padding: 1 3; border: round $accent; background: $surface; }
 """
@@ -1141,6 +1516,7 @@ class MonitorApp(App):
         self.snapshot: dict[str, Any] | None = None
         self.rows: list[dict[str, Any]] = []
         self.logs: deque[dict[str, Any]] = deque(maxlen=2000)
+        self._logs_due = False
         self._stop = threading.Event()
 
     def on_mount(self) -> None:
@@ -1159,7 +1535,9 @@ class MonitorApp(App):
         """Fetch in a thread; the answer is shown on the active screen."""
         screen = self.screen
         if isinstance(screen, RequestsScreen):
-            self._fetch(list(screen.agents), screen.limit)
+            # a conversation is whole only if all of its rows are there
+            grouped = screen.requests_table().grouped
+            self._fetch(list(screen.agents), 2000 if grouped else screen.limit)
 
     @work(thread=True, exclusive=True, group="poll")
     def _fetch(self, agents: list[str], limit: int) -> None:
@@ -1198,7 +1576,15 @@ class MonitorApp(App):
             self._stop.set()  # the app has exited
 
     def _add_log(self, entry: dict[str, Any]) -> None:
+        if self.logs and entry["ts"] <= self.logs[-1]["ts"] and entry in self.logs:
+            return  # following again starts with lines we already have
         self.logs.append(entry)
+        if not self._logs_due:  # a burst of lines is shown once
+            self._logs_due = True
+            self.set_timer(0.1, self._show_logs)
+
+    def _show_logs(self) -> None:
+        self._logs_due = False
         screen = self.screen
         if isinstance(screen, AgentScreen) and screen.is_mounted:
-            screen.add_log(entry)
+            screen.show_logs()
