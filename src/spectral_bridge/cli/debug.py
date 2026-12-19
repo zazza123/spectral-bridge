@@ -27,7 +27,7 @@ from spectral_bridge.cli.fleet import (
     name_option,
 )
 from spectral_bridge.cli.supervisor import socket_path
-from spectral_bridge.cli.visuals import visible
+from spectral_bridge.cli.visuals import clean, visible
 
 _INK, _MUTED, _ICE = "#e8eef5", "#98a4b4", "#dff2fe"
 # never amber or red here: they mean waiting and failed
@@ -58,7 +58,7 @@ def _ask(fleet: str, request: dict[str, Any]) -> dict[str, Any]:
         message = answer["error"]
         if answer.get("ids"):
             message += "\n  " + "\n  ".join(answer["ids"][:10])
-        raise click.ClickException(message)
+        raise click.ClickException(visible(message))
     return answer
 
 
@@ -111,7 +111,7 @@ def _requests_table(rows: list[dict[str, Any]]) -> Table:
     ):
         table.add_column(column, justify=justify)  # type: ignore[arg-type]
     now = time.time()
-    for row in rows:
+    for row in clean(rows):
         status = row["status"]
         if status is None:
             status_text = Text("…", style=_WARN)
@@ -199,6 +199,7 @@ def render_trace(
 ) -> Table:
     """The trace as a two-column grid: label, then what we know. Bodies are cut
     to ``body_lines`` unless ``full_bodies``."""
+    answer = clean(answer)
     record, deadline = answer["record"], answer.get("deadline")
     grid = Table.grid(padding=(0, 3))
     grid.add_column(style=_DIM, no_wrap=True)

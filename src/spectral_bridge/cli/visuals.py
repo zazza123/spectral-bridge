@@ -134,6 +134,20 @@ def visible(text: str) -> str:
     return re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", lambda m: f"\\x{ord(m[0]):02x}", text)
 
 
+def clean(value: Any, depth: int = 100) -> Any:
+    """A copy of a decoded JSON value with every string, keys included, made
+    ``visible``. For display only: replay and ``--json`` need the original."""
+    if isinstance(value, str):
+        return visible(value)
+    if not isinstance(value, (dict, list)):
+        return value
+    if not depth:
+        return "…"
+    if isinstance(value, list):
+        return [clean(item, depth - 1) for item in value]
+    return {clean(key): clean(item, depth - 1) for key, item in value.items()}
+
+
 def half_block(top: str, bottom: str, upper: bool = False) -> tuple[str, str]:
     """Two stacked pixels in one cell, as (glyph, style): the lower half is drawn
     on the colour of the upper one, or the other way round with ``upper``.

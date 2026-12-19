@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Callable, Protocol
 
 from spectral_bridge.cli import control
+from spectral_bridge.cli.visuals import clean, visible
 
 
 class SourceError(Exception):
@@ -51,11 +52,11 @@ class SocketSource:
         except (control.Unreachable, OSError, ValueError) as exc:
             raise SourceError("the supervisor is not answering") from exc
         if answer.get("ok") is False:
-            raise SourceError(answer.get("error") or "refused")
+            raise SourceError(visible(answer.get("error") or "refused"))
         return answer
 
     def snapshot(self) -> dict[str, Any]:
-        return self._call({"cmd": "snapshot"})
+        return clean(self._call({"cmd": "snapshot"}))
 
     def requests(
         self, agents: list[str], errors: bool = False, limit: int = 300
@@ -63,15 +64,15 @@ class SocketSource:
         answer = self._call(
             {"cmd": "requests", "agents": agents, "errors": errors, "limit": limit}
         )
-        return answer["requests"]
+        return clean(answer["requests"])
 
     def trace(self, request_id: str) -> dict[str, Any]:
-        return self._call({"cmd": "trace", "id": request_id})
+        return clean(self._call({"cmd": "trace", "id": request_id}))
 
     def conversation(self, request_id: str) -> dict[str, Any]:
         """The traces of every turn of the conversation this request is in."""
         try:
-            return self._call({"cmd": "conversation", "id": request_id})
+            return clean(self._call({"cmd": "conversation", "id": request_id}))
         except SourceError as exc:
             if "unknown command" not in str(exc):
                 raise
@@ -92,16 +93,18 @@ class SocketSource:
 
         from spectral_bridge.cli.replay import _replay, save_run
 
-        snapshot = self.snapshot()
+        # what is sent and saved is the original; only what is shown is cleaned
+        snapshot = self._call({"cmd": "snapshot"})
+        trace = self._call({"cmd": "trace", "id": request_id})
         fleet = snapshot["fleet"]["name"]
         by_name = {a["name"]: a for a in snapshot["agents"]}
         try:
-            run = _replay(fleet, [self.trace(request_id)], by_name, None, None, None,
+            run = _replay(fleet, [trace], by_name, None, None, None,
                           Console(file=io.StringIO()))
         except click.ClickException as exc:
-            raise SourceError(exc.message) from exc
+            raise SourceError(visible(exc.message)) from exc
         save_run(fleet, run)
-        return run
+        return clean(run)
 
     def follow_logs(
         self, on_entry: Callable[[dict[str, Any]], None], stop: threading.Event
@@ -115,6 +118,6 @@ class SocketSource:
                 if stop.is_set():
                     return
                 if "message" in entry:
-                    on_entry(entry)
+                    on_entry(clean(entry))
         except (control.Unreachable, OSError, ValueError):
             return

@@ -34,6 +34,7 @@ from spectral_bridge.cli.supervisor import (
     socket_dir,
     socket_path,
 )
+from spectral_bridge.cli.visuals import clean, visible
 
 EXIT_NOT_CONNECTED = 1
 EXIT_USAGE = 2
@@ -234,6 +235,7 @@ def ps(fleet: str, as_json: bool) -> None:
 
 
 def _ps_table(snapshot: dict[str, Any]) -> Table:
+    snapshot = clean(snapshot)
     table = Table(box=None, pad_edge=False, header_style="bold")
     for column, justify in (
         ("", "left"),
@@ -345,6 +347,7 @@ def logs(fleet: str, agents: tuple[str, ...], follow: bool, lines: int, as_json:
 
 
 def _log_line(entry: dict[str, Any]) -> Text:
+    entry = clean(entry)
     level = entry["level"]
     style = _FAIL if level in ("ERROR", "CRITICAL") else _WARN if level == "WARNING" else ""
     who = entry["agent"] or "supervisor"
@@ -397,7 +400,7 @@ def _agent_command(fleet: str, cmd: str, agent: str) -> dict[str, Any]:
     except (control.Unreachable, OSError) as exc:
         raise _unreachable(fleet) from exc
     if not answer.get("ok"):
-        raise click.ClickException(answer.get("error") or f"{cmd} refused")
+        raise click.ClickException(visible(answer.get("error") or f"{cmd} refused"))
     return answer
 
 

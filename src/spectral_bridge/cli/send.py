@@ -25,6 +25,7 @@ from spectral_bridge.cli.debug import _INK, _MUTED, _size
 from spectral_bridge.cli.fleet import _DIM, _FAIL, _OK, _WARN, _ms, name_option
 from spectral_bridge.cli.manifest import ManifestError, load
 from spectral_bridge.cli.supervisor import socket_path
+from spectral_bridge.cli.visuals import clean
 from spectral_bridge.client import (
     ADAPTER_CHAT_PATH,
     ADAPTER_RESPONSES_PATH,
@@ -245,6 +246,8 @@ def _print_turn(
     console: Console, turn: int, body: dict[str, Any], result: dict[str, Any], as_json: bool
 ) -> None:
     sent = len(json.dumps(body).encode())
+    if not as_json:
+        body, result = clean(body), clean(result)
     out = Text(f"  → turn {turn}  {_size(sent)}", style=_INK)
     if body.get("previous_response_id"):
         out.append(f"  previous_response_id={body['previous_response_id']}", style=_MUTED)

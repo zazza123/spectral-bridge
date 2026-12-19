@@ -37,6 +37,7 @@ from spectral_bridge.cli.debug import _ICE, _INK, _MUTED, _ask
 from spectral_bridge.cli.fleet import _DIM, _FAIL, _OK, _WARN, _ms, _unreachable, name_option
 from spectral_bridge.cli.send import _post, _reply_text
 from spectral_bridge.cli.supervisor import socket_path
+from spectral_bridge.cli.visuals import clean, visible
 from spectral_bridge.client import ADAPTER_CHAT_PATH
 
 REPLAY_HEADER = "X-Spectral-Replay"
@@ -261,6 +262,7 @@ _MARKS = {
 
 
 def _print_summary(console: Console, run: dict[str, Any], path: Path) -> None:
+    run = clean(run)
     for item in run["items"]:
         record, result = item["original"], item["replay"]
         kind = outcome(item)
@@ -423,6 +425,7 @@ def _stats(pairs: list[tuple[Any, Any, Any]]) -> dict[str, dict[str, Any]]:
 
 def _print_diff(left: str, right: str, stats: dict[str, Any], pairs: list[Any], kinds: list[str]) -> None:
     console = Console(highlight=False)
+    stats = clean(stats)
     a, b = stats["left"], stats["right"]
     table = Table(box=None, pad_edge=False, padding=(0, 3), header_style=f"bold {_MUTED}")
     table.add_column("")
@@ -475,7 +478,7 @@ def _print_diff(left: str, right: str, stats: dict[str, Any], pairs: list[Any], 
         console.print(Text.assemble(
             ("  one answer in full: ", _DIM),
             (f"spectral-bridge diff {right if left == 'live' else left}"
-             f"{'' if left == 'live' else ' ' + right} --request {interesting['request_id'][:12]}", _ICE),
+             f"{'' if left == 'live' else ' ' + right} --request {visible(interesting['request_id'][:12])}", _ICE),
         ))
 
 
@@ -497,7 +500,7 @@ def _diff_one(pairs: list[Any], request_id: str, left: str, right: str) -> None:
     original, a, b = found[0]
     console = Console(highlight=False)
     console.print(Text.assemble(
-        (original["request_id"], "bold"), (f"   {original.get('agent', '')}", f"bold {_ICE}"),
+        (visible(original["request_id"]), "bold"), (f"   {visible(original.get('agent', ''))}", f"bold {_ICE}"),
         (f"   {_compare(a, b)}", _MUTED),
     ))
 
@@ -514,7 +517,7 @@ def _diff_one(pairs: list[Any], request_id: str, left: str, right: str) -> None:
         console.print(Text("  the same answer on both sides", style=_DIM))
     for line in changes:
         style = _OK if line.startswith("+") else _FAIL if line.startswith("-") else _DIM if line.startswith("@") else _INK
-        console.print(Text(line, style=style))
+        console.print(Text(visible(line), style=style))
 
 
 __all__ = ["diff", "replay", "REPLAY_HEADER"]
