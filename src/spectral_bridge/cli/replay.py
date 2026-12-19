@@ -448,7 +448,7 @@ def _print_diff(left: str, right: str, stats: dict[str, Any], pairs: list[Any], 
     )
     for key in sorted(set(a["server_timing_p50"]) | set(b["server_timing_p50"])):
         table.add_row(
-            f"{key} p50",
+            Text(f"{key} p50"),
             _ms(a["server_timing_p50"].get(key)),
             _ms(b["server_timing_p50"].get(key)),
             Text("Server-Timing", style=_DIM),

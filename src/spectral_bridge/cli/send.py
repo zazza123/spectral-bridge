@@ -246,8 +246,8 @@ def _print_turn(
     console: Console, turn: int, body: dict[str, Any], result: dict[str, Any], as_json: bool
 ) -> None:
     sent = len(json.dumps(body).encode())
-    if not as_json:
-        body, result = clean(body), clean(result)
+    answer = result["body"]  # as it came, for --json
+    body, result = clean(body), clean(result)
     out = Text(f"  → turn {turn}  {_size(sent)}", style=_INK)
     if body.get("previous_response_id"):
         out.append(f"  previous_response_id={body['previous_response_id']}", style=_MUTED)
@@ -267,7 +267,7 @@ def _print_turn(
         line.append(f"   {parts}", style=_MUTED)
     console.print(line)
     if as_json:
-        console.print(json.dumps(result["body"], indent=2, ensure_ascii=False), style=_INK)
+        click.echo(json.dumps(answer, indent=2))
     elif result["ok"]:
         reply = _reply_text(result["body"])
         if reply:

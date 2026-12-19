@@ -126,9 +126,9 @@ def _requests_table(rows: list[dict[str, Any]]) -> Table:
         )
         table.add_row(
             Text(time.strftime("%H:%M:%S", time.localtime(row["started_at"])), style=_DIM),
-            row["agent"],
+            Text(row["agent"]),
             Text(row["request_id"][:8], style="bold"),
-            row["path"].removeprefix("/v1/"),
+            Text(row["path"].removeprefix("/v1/")),
             status_text,
             Text(row["error_origin"] or ("in flight" if status is None else "ok"),
                  style=_FAIL if row["error_origin"] else _DIM),

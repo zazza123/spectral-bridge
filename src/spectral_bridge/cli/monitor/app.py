@@ -1172,7 +1172,7 @@ class TraceScreen(Screen):
 
     def on_mount(self) -> None:
         self.query_one("#talk-box").border_title = "conversation"
-        self.query_one("#trace-box").border_title = f"request {self.request_id[:8]}"
+        self.query_one("#trace-box").border_title = Text(f"request {self.request_id[:8]}")
         self.query_one("#trace-box").focus()
         self.load()
         self.set_interval(2.0, self.reload_if_live)

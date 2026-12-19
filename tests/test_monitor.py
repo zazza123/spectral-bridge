@@ -1,4 +1,5 @@
 import io
+import json
 import sys
 import threading
 import time
@@ -605,3 +606,29 @@ def test_every_field_from_outside_is_cleaned_for_display_only(monkeypatch, tmp_p
     for shown in (source.trace(evil), source.requests([]), source.replay(evil)):
         assert "\\x1b" in repr(shown).replace("\\\\", "\\") and evil not in str(shown)
     assert sent == [trace] and saved == [run]
+
+
+def test_names_from_outside_are_never_read_as_markup(capsys):
+    from spectral_bridge.cli.debug import _requests_table
+    from spectral_bridge.cli.replay import _print_diff, _stats
+    from spectral_bridge.cli.send import _print_turn
+
+    link = "[link=http://x.test]click[/nope]"
+    row = {"request_id": "r1", "agent": "rag", "path": link, "started_at": 1.0, "finished_at": 2.0, "status": 200,
+           "ok": True, "error_origin": None, "input_tokens": None, "output_tokens": None}
+    out = io.StringIO()
+    Console(file=out, width=200).print(_requests_table([row]))
+    assert link in out.getvalue()
+
+    side = {"status": 200, "ok": True, "ms": 1.0, "output_tokens": None, "server_timing": {link: 1.0}}
+    pairs = [(row, side, side)]
+    _print_diff("live", "rpl_1", _stats(pairs), pairs, ["same"])
+    assert "[link=" in capsys.readouterr().out
+
+    body = {"id": "\x1b[2J", "text": f"{link}\x9b2J"}
+    result = {"status": 200, "ok": True, "ms": 1.0, "response_id": body["id"], "input_tokens": None,
+              "output_tokens": None, "bytes": 1, "body": body, "server_timing": {}}
+    _print_turn(Console(width=200), 1, {}, result, True)
+    printed = capsys.readouterr().out
+    assert "\x1b" not in printed and "\x9b" not in printed
+    assert json.loads(printed[printed.index("\n{"):]) == body
