@@ -566,3 +566,42 @@ def test_text_from_outside_cannot_control_the_terminal():
     Console(file=out, width=100, color_system=None).print(speech([("user", "a\x1b]52;c;eA==\x07b\x9bc\nd"), ("x\x1b[2J", "y")]))
     assert "\x1b" not in out.getvalue() and "\x9b" not in out.getvalue()
     assert "\\x1b]52" in out.getvalue()
+
+
+def test_every_field_from_outside_is_cleaned_for_display_only(monkeypatch, tmp_path):
+    from spectral_bridge.cli import replay as replay_module
+    from spectral_bridge.cli.debug import _requests_table, render_trace
+    from spectral_bridge.cli.fleet import _log_line
+    from spectral_bridge.cli.monitor.source import SocketSource
+
+    evil = "\x1b]52;c;eA==\x07\x9b2J"
+    record = {
+        "request_id": evil, "agent": "rag", "path": f"/v1/{evil}", "started_at": 1.0, "finished_at": 2.0,
+        "status": 500, "ok": False, "message": evil, "error_origin": "adapter_http", "server_timing": {evil: 5.0},
+        "input_tokens": None, "output_tokens": None, "capture": "full",
+        "request_body": {"input": evil}, "response_body": {evil: evil},
+    }
+    trace = {"ok": True, "record": record, "logs": [], "deadline": None, "chain": []}
+    entry = {"ts": 1.0, "agent": "rag", "source": "bridge", "level": "ERROR", "message": evil}
+    result = {"request_id": "rpl-1", "ok": False, "status": 500, "ms": 1.0, "origin": evil, "message": evil,
+              "body": {"error": evil}, "response_id": None}
+    run = {"id": "rpl_1", "notes": [evil],
+           "items": [{"original": record, "prefix": False, "replay": result, "skipped": None}]}
+
+    out = io.StringIO()
+    console = Console(file=out, width=200, color_system=None)
+    console.print(_requests_table([record]), render_trace(trace, full_bodies=True), _log_line(entry))
+    replay_module._print_summary(console, run, tmp_path)
+    assert "\\x1b]52" in out.getvalue()
+    assert not {"\x1b", "\x07", "\x9b"} & set(out.getvalue())
+
+    # the monitor: clean on screen, while replay sends and saves the original
+    answers = {"snapshot": {"fleet": {"name": "t"}, "agents": []}, "trace": trace, "requests": {"requests": [record]}}
+    monkeypatch.setattr("spectral_bridge.cli.control.call", lambda path, request, timeout: answers[request["cmd"]])
+    sent, saved = [], []
+    monkeypatch.setattr(replay_module, "_replay", lambda fleet, traces, *_: sent.extend(traces) or run)
+    monkeypatch.setattr(replay_module, "save_run", lambda fleet, run: saved.append(run))
+    source = SocketSource(tmp_path / "s")
+    for shown in (source.trace(evil), source.requests([]), source.replay(evil)):
+        assert "\\x1b" in repr(shown).replace("\\\\", "\\") and evil not in str(shown)
+    assert sent == [trace] and saved == [run]

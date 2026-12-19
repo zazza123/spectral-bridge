@@ -30,6 +30,7 @@ from rich.text import Text
 
 from spectral_bridge.cli import control
 from spectral_bridge.cli.adapters import port_in_use, target_timeout_for
+from spectral_bridge.cli.visuals import clean
 from spectral_bridge.cli.config import manifest_option
 from spectral_bridge.cli.debug import _INK, _MUTED
 from spectral_bridge.cli.fleet import _DIM, _FAIL, _OK, _WARN, EXIT_USAGE
@@ -102,7 +103,7 @@ def _finish(report: Report, as_json: bool, strict: bool) -> None:
 def _print(report: Report) -> None:
     console = Console(highlight=False)
     section = None
-    for check in report.checks:
+    for check in clean(report.checks):
         if check["section"] != section:
             section = check["section"]
             console.print(Text(f"\n  {section}", style=f"bold {_INK}"))
