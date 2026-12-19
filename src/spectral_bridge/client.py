@@ -26,6 +26,7 @@ from websockets.exceptions import (
     WebSocketException,
 )
 
+from spectral_bridge.conversations import ConversationTracker
 from spectral_bridge.events import (
     CloseReason,
     ErrorOrigin,
@@ -143,6 +144,7 @@ class RelayClient:
         default, as they are the caller's data."""
         self.name = name
         self._capture_bodies = capture_bodies
+        self._conversations = ConversationTracker()
         self._log = logger.getChild(name) if name else logger
         if max_ws_message_bytes < 1:
             raise ValueError("max_ws_message_bytes must be at least 1")
@@ -528,6 +530,7 @@ class RelayClient:
             return
 
         record = _new_record(request_id, payload, size)
+        self._conversations.start(record, payload.get("body"))
         if self._capture_bodies:
             record.request_body = payload.get("body")
         self._records[request_id] = record
@@ -555,14 +558,16 @@ class RelayClient:
         except asyncio.CancelledError:
             # cancelled by a shutdown that stopped waiting: never answered
             self._records.pop(record.request_id, None)
+            self._conversations.forget(record)
             raise
-        await self._respond(record, response, deadline)
+        await self._respond(record, response, deadline, payload.get("body"))
 
     async def _respond(
         self,
         record: RequestRecord,
         payload: dict[str, Any],
         deadline: float | None = None,
+        request_body: Any = None,
     ) -> None:
         """Send a response, keeping it until the relay acks it."""
         request_id = record.request_id
@@ -584,6 +589,7 @@ class RelayClient:
         if record.message is None and record.error_origin is not None:
             record.message = error_message(payload.get("body"))
         record.finished_at = time.time()
+        self._conversations.finish(record, request_body, payload.get("body"))
         self._emit(RequestFinished(record))
         self._drop_expired_unacked()
         self._unacked[request_id] = (deadline, frame)
