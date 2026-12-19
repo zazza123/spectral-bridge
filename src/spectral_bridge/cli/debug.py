@@ -190,9 +190,14 @@ def trace(
 
 
 def render_trace(
-    answer: dict[str, Any], *, full_bodies: bool = False, more_hint: str = "-b for all"
+    answer: dict[str, Any],
+    *,
+    full_bodies: bool = False,
+    more_hint: str = "-b for all",
+    body_lines: int = 12,
 ) -> Table:
-    """The trace as a two-column grid: label, then what we know."""
+    """The trace as a two-column grid: label, then what we know. Bodies are cut
+    to ``body_lines`` unless ``full_bodies``."""
     record, deadline = answer["record"], answer.get("deadline")
     grid = Table.grid(padding=(0, 3))
     grid.add_column(style=_DIM, no_wrap=True)
@@ -219,8 +224,8 @@ def render_trace(
     grid.add_row("timeline", _timeline(record))
     grid.add_row("tokens", _tokens(record))
     grid.add_row("", "")
-    grid.add_row("request", _body(record, "request", full_bodies, more_hint))
-    grid.add_row("response", _body(record, "response", full_bodies, more_hint))
+    grid.add_row("request", _body(record, "request", full_bodies, more_hint, body_lines))
+    grid.add_row("response", _body(record, "response", full_bodies, more_hint, body_lines))
     logs = answer.get("logs") or []
     if logs:
         lines = Text()
@@ -339,7 +344,9 @@ def _tokens(record: dict[str, Any]) -> Text:
     )
 
 
-def _body(record: dict[str, Any], which: str, full: bool, more_hint: str) -> Text:
+def _body(
+    record: dict[str, Any], which: str, full: bool, more_hint: str, keep: int = 12
+) -> Text:
     size = record.get(f"{which}_bytes")
     head = Text(f"{_size(size)}  ", style=_INK) if size else Text()
     body = record.get(f"{which}_body")
@@ -353,8 +360,9 @@ def _body(record: dict[str, Any], which: str, full: bool, more_hint: str) -> Tex
         return head
     text = json.dumps(body, indent=2, ensure_ascii=False)
     lines = text.splitlines()
-    if not full and len(lines) > 12:
-        lines = [*lines[:12], f"… {len(lines) - 12} more lines: {more_hint}"]
+    if not full and len(lines) > keep:
+        more = f"{len(lines) - keep} more lines" if keep else f"{len(lines)} lines of JSON"
+        lines = [*lines[:keep], f"… {more}: {more_hint}"]
     style = _FAIL if which == "response" and not record.get("ok", True) else _INK
     head.append("\n".join(lines), style=style)
     redacted = record.get("redacted")

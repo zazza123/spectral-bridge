@@ -15,7 +15,8 @@ from spectral_bridge.cli.monitor.app import (
     AgentsTable,
     Banner,
     Breakdown,
-    InFlightTable,
+    LogScreen,
+    LogsTable,
     Spectro,
     HelpScreen,
     MonitorApp,
@@ -23,6 +24,11 @@ from spectral_bridge.cli.monitor.app import (
     RequestsTable,
     Tiles,
     TraceScreen,
+    Turn,
+    conversations_of,
+    log_matches,
+    readable,
+    turns_bar,
     agent_mood,
     deadline_s,
     fleet_mood,
@@ -102,7 +108,7 @@ class FakeSource:
         self.asked: list[tuple] = []
         self.commands: list[tuple] = []
         self.logs = [
-            {"ts": NOW, "agent": "alpha", "source": "bridge", "level": "WARNING", "message": "adapter returned 504"},
+            {"ts": NOW, "agent": "alpha", "source": "bridge", "level": "WARNING", "message": 'adapter returned 504 for fail0001: {"error": {"message": "late"}}'},
             {"ts": NOW, "agent": "beta", "source": "bridge", "level": "INFO", "message": "beta line"},
         ]
 
@@ -126,6 +132,15 @@ class FakeSource:
         row = next(r for r in ROWS if r["request_id"] == request_id)
         body = {"messages": [{"role": "user", "content": f"line {i}"} for i in range(20)]}
         return {"ok": True, "record": dict(row, request_body=body, capture="full"), "deadline": None, "logs": []}
+
+    def conversation(self, request_id):
+        """Two turns: the one asked for is the second."""
+        asked = self.trace(request_id)
+        asked["record"].update(conversation="first001", turn=2)
+        talk = {"messages": [{"role": "user", "content": "good morning"}]}
+        answer = {"choices": [{"message": {"role": "assistant", "content": "hello, how can I help"}}]}
+        first = _row("first001", age=60.0, conversation="first001", turn=1, request_body=talk, response_body=answer)
+        return {"ok": True, "asked": request_id, "turns": [{"record": first, "deadline": None, "logs": []}, asked]}
 
     def agent_command(self, cmd, agent):
         self.commands.append((cmd, agent))
@@ -220,7 +235,7 @@ async def test_enter_traces_the_request_and_b_shows_whole_bodies():
         assert isinstance(app.screen, TraceScreen)
         assert source.traced == ["fail0001"]
         text = _plain(app.screen.query_one("#trace"))
-        assert "target_timeout" in text and "b for all" in text
+        assert "target_timeout" in text and "b shows it" in text and "line 19" not in text
         await pilot.press("b")
         await pilot.pause(0.1)
         assert "line 19" in _plain(app.screen.query_one("#trace"))
@@ -241,8 +256,9 @@ async def test_agent_screen_asks_for_its_agent_and_shows_its_logs():
         assert isinstance(screen, AgentScreen) and screen.agent_name == "alpha"
         assert source.asked[-1] == (("alpha",), 2000)
         assert {r["agent"] for r in screen.query_one(RequestsTable).shown} == {"alpha"}
-        log = "\n".join(str(line.text) for line in screen.query_one("#agent-log").lines)
-        assert "adapter returned 504" in log and "beta line" not in log
+        logs = screen.query_one(LogsTable)
+        assert [e["agent"] for e in logs.shown] == ["alpha"]
+        assert "adapter returned 504" in logs.get_row_at(0)[-1].plain
         await pilot.press("escape")
         assert isinstance(app.screen, Overview)
 
@@ -317,12 +333,12 @@ async def test_the_agent_screen_is_aligned_and_fills_the_width(size):
         await _settle(pilot, 0.5)
         screen = app.screen
         spectro = screen.query_one(Spectro)
-        requests, log = screen.query_one("#agent-requests").region, screen.query_one("#agent-log").region
-        errors, flying = screen.query_one(Breakdown).region, screen.query_one(InFlightTable).region
-        assert (spectro.region.x, spectro.region.right) == (2, size[0] - 2)
-        for left, right in ((errors, flying), (requests, log)):
-            assert (left.y, left.bottom) == (right.y, right.bottom)
-            assert (left.x, right.right) == (2, size[0] - 2)
+        requests, logs = screen.query_one("#agent-requests").region, screen.query_one("#agent-logs").region
+        for box in (spectro.region, requests, logs):
+            assert (box.x, box.right) == (2, size[0] - 2)
+        assert spectro.region.bottom == requests.y and requests.bottom == logs.y
+        assert min(requests.height, logs.height) >= 6 and logs.bottom == size[1] - 1
+        assert screen.query_one(Breakdown).region.right == size[0] - 2
         axis = _plain(spectro).rstrip().splitlines()[-1]
         assert len(axis) == spectro.content_size.width  # "now" is at the right edge
 
@@ -351,6 +367,92 @@ async def test_the_commands_are_only_in_the_footer_and_the_name_only_in_the_head
         assert not any(w.border_subtitle for w in app.screen.query("*"))
         assert "alpha" not in _plain(app.screen.query_one(Spectro))
         assert "alpha" not in app.screen.query_one("#agent-requests").border_title
+
+
+async def test_a_log_line_opens_in_full_and_leads_to_its_request():
+    source = FakeSource()
+    app = MonitorApp(source, interval=60)
+    async with app.run_test(size=(160, 48)) as pilot:
+        await _settle(pilot)
+        app.push_screen(AgentScreen("alpha"))
+        await _settle(pilot, 0.5)
+        await pilot.press("tab")
+        logs = app.screen.focused
+        assert isinstance(logs, LogsTable)
+        await pilot.press("slash", *"nothing", "enter")
+        await _settle(pilot)
+        assert logs.shown == [] and logs.has_focus
+        assert len(app.screen.query_one(RequestsTable).shown) == 3  # its own filter, untouched
+        await pilot.press("slash", *["backspace"] * 7, "enter")
+        await _settle(pilot)
+        await pilot.press("enter")
+        await _settle(pilot)
+        assert isinstance(app.screen, LogScreen)
+        text = _plain(app.screen.query_one("#log-entry"))
+        assert "fail0001" in text and '"message": "late"' in text
+        await pilot.press("enter")
+        await _settle(pilot)
+        assert isinstance(app.screen, TraceScreen) and source.traced == ["fail0001"]
+        await pilot.press("escape")
+        assert isinstance(app.screen, AgentScreen)
+
+
+async def test_zoom_gives_the_focused_table_the_screen():
+    app = MonitorApp(FakeSource(), interval=60)
+    async with app.run_test(size=(160, 48)) as pilot:
+        await _settle(pilot)
+        app.push_screen(AgentScreen("alpha"))
+        await _settle(pilot, 0.5)
+        await pilot.press("tab", "z")
+        await pilot.pause(0.1)
+        assert app.screen.query_one("#agent-logs").region.height == 47
+        await pilot.press("escape")
+        await pilot.pause(0.1)
+        assert isinstance(app.screen, AgentScreen) and app.screen.query_one("#agent-requests").region.height > 5
+
+
+async def test_a_trace_shows_the_whole_conversation_and_moves_between_turns():
+    app = MonitorApp(FakeSource(), interval=60, follow_logs=False)
+    async with app.run_test(size=(160, 48)) as pilot:
+        await _settle(pilot)
+        app.push_screen(TraceScreen("fail0001"))
+        await _settle(pilot)
+        screen = app.screen
+        turns = list(screen.query(Turn))
+        assert [t.has_class("-selected") for t in turns] == [False, True]
+        assert "good morning" in _plain(turns[0]) and "hello, how can I help" in _plain(turns[0])
+        assert "2 turns" in str(screen.query_one("#talk-box").border_title)
+        assert "1 failed" in str(screen.query_one("#talk-box").border_title)
+        await pilot.press("left")
+        assert screen.request_id == "first001" and turns[0].has_class("-selected")
+        assert "first001" in _plain(screen.query_one("#trace"))
+        await pilot.press("left")  # already the first
+        assert screen.request_id == "first001"
+
+
+async def test_c_lists_conversations_and_enter_opens_the_failed_turn(monkeypatch):
+    rows = [
+        _row("aa000003", age=10.0, conversation="aa000001", turn=3),
+        _row("aa000002", status=500, origin="adapter_http", age=20.0, conversation="aa000001", turn=2),
+        _row("aa000001", age=30.0, conversation="aa000001", turn=1),
+        _row("bb000001", age=25.0, conversation="bb000001", turn=1),
+    ]
+    monkeypatch.setitem(globals(), "ROWS", rows)
+    source = FakeSource()
+    app = MonitorApp(source, interval=60, follow_logs=False)
+    async with app.run_test(size=(160, 48)) as pilot:
+        await _settle(pilot)
+        await pilot.press("c")
+        await _settle(pilot)
+        table = app.screen.query_one(RequestsTable)
+        assert [(g["conversation"], len(g["turns"])) for g in table.shown] == [("aa000001", 3), ("bb000001", 1)]
+        assert table.virtual_size.width <= table.size.width
+        await pilot.press("enter")
+        await _settle(pilot)
+        assert source.traced == ["aa000002"]
+        await pilot.press("escape", "c")
+        await _settle(pilot)
+        assert len(table.shown) == 4
 
 
 # ── helpers ───────────────────────────────────────────────────────────────────
@@ -388,6 +490,24 @@ def test_deadline_is_the_pass_through_target_timeout():
 )
 def test_filter_words(query, expected):
     assert matches(ROWS[2], query) is expected
+
+
+def test_rows_without_a_conversation_are_their_own():
+    assert len(conversations_of(ROWS)) == len(ROWS)  # an older `up`
+
+
+@pytest.mark.parametrize("turns", [1, 3, 30])
+def test_turns_bar_fits_its_width(turns):
+    rows = [_row(f"r{i}", ms=100.0 * (i + 1)) for i in range(turns)]
+    assert len(turns_bar(rows, 22).plain) <= 22
+
+
+def test_log_filter_and_readable_messages():
+    entry = {"source": "adapter", "level": "WARNING", "message": "[4b6b] target returned 500: {'error': None}"}
+    assert log_matches(entry, "source:adapter level:warn TARGET")
+    assert not log_matches(entry, "source:bridge") and not log_matches(entry, "timeout")
+    assert readable(entry["message"]).endswith('{\n  "error": null\n}')
+    assert readable("cut {'a': 1") == "cut {'a': 1" and readable("plain") == "plain"
 
 
 def test_where_bar_fills_its_width():
