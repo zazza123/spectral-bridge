@@ -18,7 +18,6 @@ import time
 from collections import Counter, deque
 from typing import Any
 
-from rich.console import Group
 from rich.table import Table
 from rich.text import Text
 from textual import work
@@ -223,26 +222,76 @@ def log_text(entry: dict[str, Any], show_agent: bool = True) -> Text:
 # ── shared widgets ────────────────────────────────────────────────────────────
 
 
-class RequestsBar(Static):
-    """The line over a requests table: scope, counts, filter, pause."""
-
-    def show(self, table: "RequestsTable") -> None:
-        text = Text("requests", style=f"bold {INK}")
-        text.append(f"   {table.only or 'all agents'} · newest first · ", style=DIM)
-        text.append(f"{len(table.shown):,}", style=INK)
-        if len(table.shown) != table.seen:
-            text.append(f" of {table.seen:,}", style=DIM)
-        if table.errors_only:
-            text.append("   errors only", style=f"bold {RED}")
-        if table.filter_text:
-            text.append("   / ", style=DIM)
-            text.append(table.filter_text, style=f"bold {ICE}")
-        if table.paused:
-            text.append("   ❚❚ paused", style=f"bold {AMBER}")
-        self.update(text)
+def requests_title(table: "RequestsTable") -> Text:
+    """The title of a requests box: counts, filter, pause."""
+    text = Text("requests", style=f"bold {INK}")
+    text.append(" · newest first · ", style=DIM)
+    text.append(f"{len(table.shown):,}", style=INK)
+    if len(table.shown) != table.seen:
+        text.append(f" of {table.seen:,}", style=DIM)
+    if table.errors_only:
+        text.append(" · errors only", style=f"bold {RED}")
+    if table.filter_text:
+        text.append(" · / ", style=DIM)
+        text.append(table.filter_text, style=f"bold {ICE}")
+    if table.paused:
+        text.append(" · ❚❚ paused", style=f"bold {AMBER}")
+    return text
 
 
-class RequestsTable(DataTable):
+class FittedTable(DataTable):
+    """A table as wide as its box: the ``STRETCH`` column takes the width the
+    others leave, and ``OPTIONAL`` columns go, in order, when that is too little."""
+
+    COLUMNS: list[tuple[str, str, int]] = []
+    STRETCH = ""
+    MIN_STRETCH = 10
+    OPTIONAL: tuple[str, ...] = ()
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.widths: dict[str, int] = {}
+
+    def wanted(self) -> dict[str, int]:
+        return {key: width for key, _, width in self.COLUMNS}
+
+    def on_resize(self) -> None:
+        # one cell is always left for the scrollbar, so nothing moves when it appears
+        room = self.container_size.width - self.styles.gutter.width - 1
+        if room <= 0:
+            return
+        widths = self.wanted()
+
+        def left() -> int:
+            others = sum(width for key, width in widths.items() if key != self.STRETCH)
+            return room - others - 2 * self.cell_padding * len(widths)
+
+        for key in self.OPTIONAL:
+            if left() >= self.MIN_STRETCH:
+                break
+            widths.pop(key, None)
+        widths[self.STRETCH] = max(self.MIN_STRETCH, left())
+        if widths == self.widths:
+            return
+        self.widths = widths
+        self.clear(columns=True)
+        for key, label, _ in self.COLUMNS:
+            if key in widths:
+                self.add_column(Text(label, style=f"bold {MUTED}"), key=key, width=widths[key])
+        self.refit()
+
+    def refit(self) -> None:
+        """Fill the table again, after its columns changed."""
+        self.app.refresh_now()
+
+    def add_cells(self, cells: dict[str, Text], key: str | None = None) -> None:
+        self.add_row(*(cells[k] for k in self.widths), key=key)
+
+
+class RequestsTable(FittedTable):
+    BINDINGS = [Binding("enter", "select_cursor", "trace")]
+    STRETCH = "where"
+    OPTIONAL = ("tokens", "path")
     COLUMNS = [
         ("time", "time", 8),
         ("agent", "agent", 14),
@@ -251,8 +300,8 @@ class RequestsTable(DataTable):
         ("status", "status", 6),
         ("origin", "origin", 16),
         ("latency", "latency", 14),
-        ("tokens", "tokens in→out", 13),
-        ("where", "where the time went", 22),
+        ("tokens", "tok in→out", 10),
+        ("where", "time split", 22),
     ]
 
     def __init__(self, only: str | None = None, **kwargs: Any) -> None:
@@ -264,13 +313,15 @@ class RequestsTable(DataTable):
         self.shown: list[dict[str, Any]] = []
         self.seen = 0
 
-    def on_mount(self) -> None:
-        for key, label, width in self.COLUMNS:
-            if key == "agent" and self.only:
-                continue
-            self.add_column(Text(label, style=f"bold {MUTED}"), key=key, width=width)
+    def wanted(self) -> dict[str, int]:
+        widths = super().wanted()
+        if self.only:
+            del widths["agent"]
+        return widths
 
     def show(self, rows: list[dict[str, Any]], deadlines: dict[str, float]) -> None:
+        if not self.widths:
+            return  # not laid out yet
         if self.paused:
             return
         self.seen = len(rows)
@@ -289,16 +340,19 @@ class RequestsTable(DataTable):
             if key in used:
                 continue
             used.add(key)
-            self.add_row(*self._cells(row, deadlines.get(row.get("agent", ""), 600.0)), key=key)
+            self.add_cells(self._cells(row, deadlines.get(row.get("agent", ""), 600.0)), key=key)
         if current is not None:
             for i, row in enumerate(self.shown):
                 if row_key(row) == row_key(current):
                     self.move_cursor(row=i, animate=False, scroll=False)
                     break
-        for bar_ in self.screen.query(RequestsBar):
-            bar_.show(self)
+        self.show_title()
 
-    def _cells(self, row: dict[str, Any], deadline: float) -> list[Text]:
+    def show_title(self) -> None:
+        if self.parent is not None:
+            self.parent.border_title = requests_title(self)
+
+    def _cells(self, row: dict[str, Any], deadline: float) -> dict[str, Text]:
         total = total_ms(row)
         if total is None:
             age = time.time() - row["started_at"]
@@ -306,20 +360,17 @@ class RequestsTable(DataTable):
             latency.append(f" / {deadline:g}s", style=DIM)
         else:
             latency = Text(f"{_ms(total):>6}", style=INK if row["ok"] else RED)
-        cells = [
-            Text(time.strftime("%H:%M:%S", time.localtime(row["started_at"])), style=DIM),
-            Text(row.get("agent", ""), style=ICE),
-            Text(row["request_id"][:8], style=f"bold {INK}"),
-            Text(row["path"].removeprefix("/v1/"), style=MUTED),
-            status_text(row),
-            origin_text(row),
-            latency,
-            tokens_text(row),
-            where_bar(row, 20, deadline),
-        ]
-        if self.only:
-            cells.pop(1)
-        return cells
+        return {
+            "time": Text(time.strftime("%H:%M:%S", time.localtime(row["started_at"])), style=DIM),
+            "agent": Text(row.get("agent", ""), style=ICE),
+            "id": Text(row["request_id"][:8], style=f"bold {INK}"),
+            "path": Text(row["path"].removeprefix("/v1/"), style=MUTED),
+            "status": status_text(row),
+            "origin": origin_text(row),
+            "latency": latency,
+            "tokens": tokens_text(row),
+            "where": where_bar(row, self.widths["where"], deadline),
+        }
 
     def selected(self) -> dict[str, Any] | None:
         if not self.shown or self.cursor_row < 0:
@@ -343,10 +394,10 @@ class RequestsScreen(Screen):
 
     BINDINGS = [
         # enter is the table's own: it selects the row (on_data_table_row_selected)
-        Binding("e", "errors", "errors only"),
+        Binding("e", "errors", "errors"),
         Binding("slash", "filter", "filter"),
         Binding("space", "pause", "pause"),
-        Binding("b", "body", "trace + body"),
+        Binding("b", "body", "bodies"),
         Binding("R", "replay", "replay"),
         Binding("question_mark", "help", "keys"),
         Binding("q", "app.quit", "quit"),
@@ -386,8 +437,7 @@ class RequestsScreen(Screen):
     def action_pause(self) -> None:
         table = self.requests_table()
         table.paused = not table.paused
-        for bar_ in self.query(RequestsBar):
-            bar_.show(table)
+        table.show_title()
 
     def action_filter(self) -> None:
         box = self.query_one(FilterInput)
@@ -443,19 +493,20 @@ class Banner(Static):
         self.frame += 1
         mood = fleet_mood(snapshot)
         face = {"gone": "down", "idle": "blink" if self.frame % 7 == 3 else "idle"}.get(mood, mood)
-        info = Text("\n\n")
+        info = Text("\n\n", no_wrap=True, overflow="ellipsis")
         if snapshot is not None:
             fleet = snapshot["fleet"]
             up = _duration(time.time() - fleet["started_at"]) if fleet.get("started_at") else "-"
             for label, value in (
                 ("relay", fleet["relay_url"]),
-                ("fleet", f"{fleet['name']}  {fleet['manifest']}"),
+                ("fleet", fleet["name"]),
+                ("file", fleet["manifest"]),
                 ("pid", f"{fleet['pid']}   up {up}"),
             ):
                 info.append(f"{label:<7}", style=DIM)
                 info.append(f"{value}\n", style=INK)
         else:
-            info.append("\n\n\n")
+            info.append("\n\n\n\n")
         info.append("boo    ", style=DIM)
         info.append(MOOD_LINE[mood], style=f"italic {RED if mood == 'gone' else ICE}")
         grid = Table.grid(padding=(0, 3))
@@ -502,7 +553,7 @@ class Tiles(Static):
             tile("in flight", str(sum(a["in_flight"] for a in agents)), "across agents", ICE),
             tile("slowest p95", _ms(slow[0]) if slow else "-", slow[1] if slow else f"last {minutes} min", INK),
             tile(
-                f"errors · last {minutes} min",
+                f"errors · {minutes} min",
                 f"{errors}  ({errors / window:.1%})" if window else str(errors),
                 f"{window} requests",
                 RED if errors else INK,
@@ -515,7 +566,11 @@ def _tokens(n: int) -> str:
     return f"{n / 1000:.1f}k" if n >= 1000 else str(n)
 
 
-class AgentsTable(DataTable):
+class AgentsTable(FittedTable):
+    BINDINGS = [Binding("enter", "select_cursor", "open agent")]
+    STRETCH = "note"
+    MIN_STRETCH = 22
+    OPTIONAL = ("tokens", "adapter", "uptime")
     COLUMNS = [
         ("state", "", 2),
         ("agent", "agent", 14),
@@ -534,25 +589,28 @@ class AgentsTable(DataTable):
         super().__init__(cursor_type="row", cursor_foreground_priority="renderable", **kwargs)
         self.names: list[str] = []
 
-    def on_mount(self) -> None:
-        for key, label, width in self.COLUMNS:
-            self.add_column(Text(label, style=f"bold {MUTED}"), key=key, width=width)
+    def refit(self) -> None:
+        self.names = []  # the rows are gone with the columns
+        super().refit()
 
     def show(self, snapshot: dict[str, Any] | None) -> None:
+        if not self.widths:
+            return  # not laid out yet
         agents = (snapshot or {}).get("agents", [])
         names = [a["name"] for a in agents]
         hi = max((max(a.get("per_min") or [0]) for a in agents), default=0) or 1
         if names != self.names:
             self.clear()
             for a in agents:
-                self.add_row(*self._cells(a, hi), key=a["name"])
+                self.add_cells(self._cells(a, hi), key=a["name"])
             self.names = names
             return
         for a in agents:
-            for (key, _, _), value in zip(self.COLUMNS, self._cells(a, hi)):
-                self.update_cell(a["name"], key, value)
+            cells = self._cells(a, hi)
+            for key in self.widths:
+                self.update_cell(a["name"], key, cells[key])
 
-    def _cells(self, a: dict[str, Any], hi: float) -> list[Text]:
+    def _cells(self, a: dict[str, Any], hi: float) -> dict[str, Text]:
         glyph, color = _STATE_STYLE.get(a["state"], ("?", DIM))
         connected = a["state"] == "connected"
         if connected:
@@ -569,19 +627,19 @@ class AgentsTable(DataTable):
         spark.append(f" {a['req_per_min']:>3}", style=INK)
         window = a["requests_window"]
         err = a["errors_window"] / window if window else 0.0
-        return [
-            Text(glyph, style=f"bold {color}"),
-            Text(a["name"], style=f"bold {INK}"),
-            adapter,
-            uptime,
-            spark,
-            Text(f"{a['in_flight']:>5}", style=ICE),
-            Text(_ms(a["p50_ms"]), style=INK),
-            Text(_ms(a["p95_ms"]), style=INK),
-            Text(f"{err:.1%}" if window else "-", style=RED if a["errors_window"] else DIM),
-            Text(_tokens(a["tok_per_min"]) if a["tok_per_min"] else "-", style=INK),
-            _last_error(a),
-        ]
+        return {
+            "state": Text(glyph, style=f"bold {color}"),
+            "agent": Text(a["name"], style=f"bold {INK}"),
+            "adapter": adapter,
+            "uptime": uptime,
+            "traffic": spark,
+            "inflight": Text(f"{a['in_flight']:>5}", style=ICE),
+            "p50": Text(_ms(a["p50_ms"]), style=INK),
+            "p95": Text(_ms(a["p95_ms"]), style=INK),
+            "errors": Text(f"{err:.1%}" if window else "-", style=RED if a["errors_window"] else DIM),
+            "tokens": Text(_tokens(a["tok_per_min"]) if a["tok_per_min"] else "-", style=INK),
+            "note": _last_error(a),
+        }
 
     def selected(self) -> str | None:
         if not self.names or self.cursor_row < 0:
@@ -591,8 +649,9 @@ class AgentsTable(DataTable):
 
 class Overview(RequestsScreen):
     BINDINGS = [
-        Binding("r", "restart", "restart agent"),
-        Binding("d", "drain", "drain agent"),
+        Binding("tab", "app.focus_next", "switch table"),
+        Binding("r", "restart", "restart"),
+        Binding("d", "drain", "drain"),
     ]
 
     def agent_for_command(self) -> str | None:
@@ -603,18 +662,12 @@ class Overview(RequestsScreen):
         yield Tiles(id="tiles")
         yield AgentsTable(id="agents")
         with Vertical(id="requests-box"):
-            yield RequestsBar(id="requests-bar")
             yield FilterInput(placeholder="agent:name status>=400 origin:adapter_timeout path:responses id", id="filter")
             yield RequestsTable(id="requests")
-        yield Footer()
+        yield Footer(show_command_palette=False)
 
     def on_mount(self) -> None:
-        agents = self.query_one(AgentsTable)
-        agents.border_title = "agents"
-        agents.border_subtitle = "enter opens an agent · r restart · d drain"
-        self.query_one("#requests-box").border_subtitle = (
-            "enter trace · b bodies · R replay · e errors · / filter · space pause"
-        )
+        self.query_one(AgentsTable).border_title = "agents"
         self.query_one(FilterInput).display = False
         self.requests_table().focus()
 
@@ -685,23 +738,34 @@ class AgentHeader(Static):
 class Breakdown(Static):
     """Errors by origin, and where the time went (median)."""
 
+    MAX_ORIGINS = 3
+
     def show(self, rows: list[dict[str, Any]], window_s: float) -> None:
         now = time.time()
+        self.border_title = f"last {window_s / 60:.0f} min"
         recent = [r for r in rows if r.get("finished_at") and now - r["finished_at"] <= window_s]
-        text = Text(f"errors by origin · last {window_s / 60:.0f} min\n", style=f"bold {INK}")
+        text = Text("errors by origin\n", style=f"bold {INK}")
+        room = self.content_size.width - 34  # what is left of a line for the explanation
         failed = Counter((r["status"], r.get("error_origin") or "error") for r in recent if not r["ok"])
         if not failed:
             text.append("none\n", style=DIM)
         top = max(failed.values(), default=1)
-        for (status, origin), n in failed.most_common(6):
+        origins = failed.most_common()
+        for (status, origin), n in origins[: self.MAX_ORIGINS]:
             text.append(f"{status} {origin:<16}", style=RED)
-            text.append_text(bar(n / top, 10, RED))
-            text.append(f" {n:>3}\n", style=INK)
-            text.append(f"    {EXPLAIN.get(origin, '')}\n", style=DIM)
+            text.append_text(bar(n / top, 8, RED))
+            text.append(f" {n:>3}  ", style=INK)
+            why = EXPLAIN.get(origin, "")
+            if len(why) > room:
+                why = f"{why[: room - 1]}…" if room > 8 else ""
+            text.append(f"{why}\n", style=DIM)
+        if len(origins) > self.MAX_ORIGINS:
+            rest = sum(n for _, n in origins[self.MAX_ORIGINS :])
+            text.append(f"and {rest} more, of other origins\n", style=DIM)
         ok = [r for r in recent if r["ok"]]
         text.append("\nwhere the time went · median\n", style=f"bold {INK}")
         if not ok:
-            text.append("no answered requests yet\n", style=DIM)
+            text.append("no answered requests yet", style=DIM)
             self.update(text)
             return
         totals = [total_ms(r) or 0.0 for r in ok]
@@ -718,30 +782,35 @@ class Breakdown(Static):
             "started_at": 1.0 - total / 1000,
             "server_timing": {k: statistics.median(v) for k, v in parts.items()},
         }
-        text.append_text(where_bar(typical, 34, 600))
+        text.append_text(where_bar(typical, max(20, self.content_size.width), 600))
         text.append("\n")
         for key, values in parts.items():
             text.append(f"{key} {_ms(statistics.median(values))}  ", style=MUTED)
-        text.append(f"adapter {_ms(adapter)}  total {_ms(total)}\n", style=MUTED)
+        text.append(f"adapter {_ms(adapter)}  total {_ms(total)}", style=MUTED)
         if not parts:
-            text.append("no Server-Timing from the adapter: one opaque block\n", style=DIM)
+            text.append("  no Server-Timing from the adapter", style=DIM)
         self.update(text)
 
 
-class InFlightTable(DataTable):
+class InFlightTable(FittedTable):
+    COLUMNS = [
+        ("id", "request", 10),
+        ("path", "endpoint", 16),
+        ("size", "body", 8),
+        ("age", "age · towards the deadline", 34),
+    ]
+    STRETCH = "age"
+    MIN_STRETCH = 30
+    OPTIONAL = ("size", "path")
+
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(cursor_type="none", **kwargs)
-
-    def on_mount(self) -> None:
-        for key, label, width in (
-            ("id", "request", 10),
-            ("path", "endpoint", 16),
-            ("size", "body", 8),
-            ("age", "age · towards the deadline", 34),
-        ):
-            self.add_column(Text(label, style=f"bold {MUTED}"), key=key, width=width)
+        # nothing to select here: tab goes from the requests to the logs
+        self.can_focus = False
 
     def show(self, rows: list[dict[str, Any]], deadline: float) -> None:
+        if not self.widths:
+            return  # not laid out yet
         self.clear()
         now = time.time()
         live = sorted((r for r in rows if r["status"] is None), key=lambda r: r["started_at"])
@@ -749,14 +818,14 @@ class InFlightTable(DataTable):
             age = now - row["started_at"]
             frac = min(age / deadline, 1.0)
             color = RED if frac > 0.8 else AMBER if frac > 0.5 else ICE
-            line = bar(frac, 16, color)
+            line = bar(frac, max(10, self.widths["age"] - 18), color)
             line.append(f" {_ms(age * 1000):>6} / {deadline:g}s", style=INK)
-            self.add_row(
-                Text(row["request_id"][:8], style=ICE),
-                Text(row["path"].removeprefix("/v1/"), style=INK),
-                Text(_size(row.get("request_bytes")), style=MUTED),
-                line,
-            )
+            self.add_cells({
+                "id": Text(row["request_id"][:8], style=ICE),
+                "path": Text(row["path"].removeprefix("/v1/"), style=INK),
+                "size": Text(_size(row.get("request_bytes")), style=MUTED),
+                "age": line,
+            })
 
 
 def _size(value: int | None) -> str:
@@ -766,14 +835,29 @@ def _size(value: int | None) -> str:
 
 
 class Spectro(Static):
-    def show(self, rows: list[dict[str, Any]], name: str) -> None:
-        points = [(r["finished_at"], total_ms(r) or 0.0) for r in rows if r.get("finished_at")]
-        head = Text.assemble(
-            ("latency spectrogram  ", f"bold {INK}"),
-            (name, f"bold {ICE}"),
-            ("   time × log latency, colour = requests per 10 s", DIM),
-        )
-        self.update(Group(head, spectrogram(points, time.time(), columns=60, rows=6)))
+    """Latency over time, as wide as the screen: one column is 10 seconds."""
+
+    LABELS = 8  # the latency labels and the axis, left of the columns
+    points: list[tuple[float, float]] = []
+
+    def on_mount(self) -> None:
+        title = Text("latency spectrogram", style=f"bold {INK}")
+        title.append(" · colour = requests per 10 s", style=DIM)
+        self.border_title = title
+
+    def show(self, rows: list[dict[str, Any]]) -> None:
+        self.points = [(r["finished_at"], total_ms(r) or 0.0) for r in rows if r.get("finished_at")]
+        self.draw()
+
+    def on_resize(self) -> None:
+        self.draw()
+
+    def draw(self) -> None:
+        width, height = self.content_size
+        if width > self.LABELS and height > 2:
+            self.update(
+                spectrogram(self.points, time.time(), columns=width - self.LABELS, rows=height - 2)
+            )
 
 
 class AgentScreen(RequestsScreen):
@@ -796,20 +880,17 @@ class AgentScreen(RequestsScreen):
         yield AgentHeader(id="agent-header")
         with Horizontal(id="agent-body"):
             yield Breakdown(id="breakdown")
-            with Vertical(id="agent-mid"):
-                yield InFlightTable(id="inflight")
-                yield Spectro(id="spectro")
+            yield InFlightTable(id="inflight")
+        yield Spectro(id="spectro")
         with Horizontal(id="agent-bottom"):
             with Vertical(id="agent-requests"):
-                yield RequestsBar()
                 yield FilterInput(placeholder="status>=400 origin:adapter_timeout path:responses id", id="filter")
                 yield RequestsTable(only=self.agent_name, id="agent-req")
-            yield RichLog(id="agent-log", markup=False, highlight=False, wrap=True, max_lines=500)
-        yield Footer()
+            yield RichLog(id="agent-log", markup=False, highlight=False, wrap=True, min_width=1, max_lines=500)
+        yield Footer(show_command_palette=False)
 
     def on_mount(self) -> None:
         self.query_one("#inflight").border_title = "in flight"
-        self.query_one("#agent-requests").border_subtitle = "enter trace · b bodies · R replay · e errors · / filter"
         self.query_one("#agent-log").border_title = "logs"
         self.query_one(FilterInput).display = False
         log = self.query_one(RichLog)
@@ -830,7 +911,7 @@ class AgentScreen(RequestsScreen):
         mine = [dict(r, agent=self.agent_name) for r in rows if r.get("agent", self.agent_name) == self.agent_name]
         self.query_one(Breakdown).show(mine, float(agent["window_s"]) if agent else 300.0)
         self.query_one(InFlightTable).show(mine, deadline_s(agent))
-        self.query_one(Spectro).show(mine, self.agent_name)
+        self.query_one(Spectro).show(mine)
         super().show_data(snapshot, mine)
 
 
@@ -854,12 +935,11 @@ class TraceScreen(Screen):
     def compose(self) -> ComposeResult:
         with VerticalScroll(id="trace-box"):
             yield Static(Text("asking the supervisor…", style=DIM), id="trace")
-        yield Footer()
+        yield Footer(show_command_palette=False)
 
     def on_mount(self) -> None:
         box = self.query_one("#trace-box")
         box.border_title = f"trace {self.request_id[:8]}"
-        box.border_subtitle = "b all of the bodies · r reload · esc back"
         self.load()
 
     @work(thread=True, exclusive=True, group="trace")
@@ -1024,23 +1104,25 @@ CSS = """
 Screen { background: $background; }
 #banner { height: 10; padding: 1 2 0 2; }
 #tiles { height: 4; padding: 1 4 0 4; }
-#agents { height: auto; max-height: 12; margin: 1 2 0 2; background: $surface; border: round $panel-lighten-1; border-title-color: $text-muted; border-subtitle-color: $text-muted; }
-#requests-box, #agent-requests { margin: 1 2 0 2; border: round $panel-lighten-1; background: $surface; border-subtitle-color: $text-muted; }
-RequestsBar { height: 1; margin: 0 1; }
+#agents, #requests-box, #breakdown, #inflight, #spectro, #agent-requests, #agent-log {
+    border: round $panel-lighten-1; background: $surface; border-title-color: $text;
+}
+#agents { height: auto; max-height: 12; margin: 1 2 0 2; }
+#requests-box { margin: 1 2 0 2; }
 FilterInput { height: 1; border: none; margin: 0 1; background: $panel; padding: 0 1; }
-RequestsTable, InFlightTable, AgentsTable { background: $surface; scrollbar-size: 1 1; }
+DataTable { background: $surface; scrollbar-size: 0 1; }
 DataTable > .datatable--cursor { background: $panel; }
 DataTable > .datatable--header { background: $surface; }
 #agent-header { height: 10; padding: 1 2 0 2; }
-#agent-body { height: 20; margin: 0 2; }
-#breakdown { width: 50; border: round $panel-lighten-1; padding: 0 1; background: $surface; }
-#agent-mid { margin-left: 1; }
-#inflight { height: 8; border: round $panel-lighten-1; border-title-color: $text; }
-#spectro { border: round $panel-lighten-1; padding: 0 1; background: $surface; }
-#agent-bottom { margin: 0 0 0 0; }
-#agent-requests { width: 2fr; margin-right: 1; }
-#agent-log { width: 1fr; margin: 1 2 0 0; border: round $panel-lighten-1; background: $surface; border-title-color: $text; scrollbar-size: 1 1; }
-#trace-box { margin: 1 2; padding: 1 2; border: round $panel-lighten-1; background: $surface; border-title-color: $text; border-subtitle-color: $text-muted; }
+/* the agent screen: three rows with the same left and right edges */
+#agent-body { height: 11; margin: 0 2; }
+#breakdown { width: 1fr; height: 100%; padding: 0 1; margin-right: 1; }
+#inflight { width: 1fr; height: 100%; }
+#spectro { height: 10; margin: 0 2; padding: 0 1; }
+#agent-bottom { height: 1fr; margin: 0 2; }
+#agent-requests { width: 5fr; height: 100%; margin-right: 1; }
+#agent-log { width: 2fr; height: 100%; padding: 0 1; scrollbar-size: 1 1; }
+#trace-box { margin: 1 2; padding: 1 2; border: round $panel-lighten-1; background: $surface; border-title-color: $text; }
 HelpScreen, ReplayScreen, ConfirmAgentCommand { align: center middle; background: $background 60%; }
 #modal { width: auto; max-width: 100; height: auto; padding: 1 3; border: round $accent; background: $surface; }
 """
