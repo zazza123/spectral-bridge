@@ -14,6 +14,9 @@ from spectral_bridge.cli.monitor.app import (
     ReplayScreen,
     AgentsTable,
     Banner,
+    Breakdown,
+    InFlightTable,
+    Spectro,
     HelpScreen,
     MonitorApp,
     Overview,
@@ -151,7 +154,7 @@ class FakeSource:
 
 
 def _plain(widget) -> str:
-    console = Console(width=200, record=True, file=io.StringIO())
+    console = Console(width=240, record=True, file=io.StringIO())
     console.print(widget.content)
     return console.export_text()
 
@@ -305,6 +308,51 @@ async def test_restart_and_drain_ask_first():
         assert source.commands[-1] == ("drain", "beta")
 
 
+@pytest.mark.parametrize("size", [(120, 40), (160, 48), (210, 60)])
+async def test_the_agent_screen_is_aligned_and_fills_the_width(size):
+    app = MonitorApp(FakeSource(), interval=60)
+    async with app.run_test(size=size) as pilot:
+        await _settle(pilot)
+        app.push_screen(AgentScreen("alpha"))
+        await _settle(pilot, 0.5)
+        screen = app.screen
+        spectro = screen.query_one(Spectro)
+        requests, log = screen.query_one("#agent-requests").region, screen.query_one("#agent-log").region
+        errors, flying = screen.query_one(Breakdown).region, screen.query_one(InFlightTable).region
+        assert (spectro.region.x, spectro.region.right) == (2, size[0] - 2)
+        for left, right in ((errors, flying), (requests, log)):
+            assert (left.y, left.bottom) == (right.y, right.bottom)
+            assert (left.x, right.right) == (2, size[0] - 2)
+        axis = _plain(spectro).rstrip().splitlines()[-1]
+        assert len(axis) == spectro.content_size.width  # "now" is at the right edge
+
+
+@pytest.mark.parametrize("width", [120, 160, 210])
+async def test_tables_fit_their_box(width):
+    app = MonitorApp(FakeSource(), interval=60, follow_logs=False)
+    async with app.run_test(size=(width, 48)) as pilot:
+        await _settle(pilot)
+        for table in (app.screen.query_one(AgentsTable), app.screen.query_one(RequestsTable)):
+            assert table.row_count and table.virtual_size.width <= table.size.width
+        assert "errors" in app.screen.query_one(AgentsTable).widths
+        await pilot.resize_terminal(190, 48)
+        await _settle(pilot)
+        assert "tokens" in app.screen.query_one(AgentsTable).widths
+        assert app.screen.query_one(AgentsTable).row_count == 3
+
+
+async def test_the_commands_are_only_in_the_footer_and_the_name_only_in_the_header():
+    app = MonitorApp(FakeSource(), interval=60, follow_logs=False)
+    async with app.run_test(size=(190, 50)) as pilot:
+        await _settle(pilot)
+        assert not any(w.border_subtitle for w in app.screen.query("*"))
+        app.push_screen(AgentScreen("alpha"))
+        await _settle(pilot)
+        assert not any(w.border_subtitle for w in app.screen.query("*"))
+        assert "alpha" not in _plain(app.screen.query_one(Spectro))
+        assert "alpha" not in app.screen.query_one("#agent-requests").border_title
+
+
 # ── helpers ───────────────────────────────────────────────────────────────────
 
 
@@ -352,6 +400,16 @@ def test_where_bar_fills_its_width():
 def test_boo_is_16_by_8_cells(mood, mode):
     lines = ghost(mood, step=1, mode=mode).plain.split("\n")
     assert len(lines) == 8 and {len(line) for line in lines} == {16}
+
+
+@pytest.mark.parametrize("step", range(4))
+def test_boo_has_no_light_line_outside_its_outline(step):
+    # a half block shows its background at the edge of the cell in many fonts: where a
+    # cell is dark above and light below, the light colour must be the glyph
+    text = ghost("idle", step)
+    assert "▀" not in text.plain
+    top_row = {str(span.style) for span in text.spans if span.start < 16}
+    assert not any(style.endswith("on #f4fbff") for style in top_row)
 
 
 def test_ascii_fallbacks_use_no_unicode():

@@ -31,15 +31,16 @@ RED = "#f26b6b"
 
 # ── Boo: a 16x16, 4-tone pixel ghost, drawn with half blocks (16 x 8 cells) ───
 # pixels: "." transparent, "1" ink (outline, eyes), "2" shade, "3" body, "4" accent
-_TONES = {"1": "#0e2442", "4": "#4fd1b5", "2": "#a6e8da", "3": "#f4fbff"}
+# ink is the monitor's own background, so the outline only shows on a light terminal
+_TONES = {"1": BG, "4": "#4fd1b5", "2": "#a6e8da", "3": "#f4fbff"}
 
 _HEAD = [
-    "......1111......",
-    "....11333311....",
-    "...1333333331...",
+    ".....111111.....",
+    "...1133333311...",
     "..133333333331..",
+    ".13333333333331.",
     ".13333333333321.",
-    ".13333333333321.",
+    "1333333333333321",
     "1333333333333321",
     "1333333333333321",
     "1333333333333321",
@@ -54,14 +55,12 @@ MOODS = ("idle", "blink", "happy", "worried", "down", "sleep")
 
 
 def _hem(shift: int) -> list[str]:
-    """Four rounded lobes, 4 px each; ``shift`` ripples them sideways."""
-    row_a, row_b = [], []
+    """Four lobes, 2 px wide and a whole cell tall; ``shift`` ripples them sideways."""
+    row = []
     for c in range(16):
-        phase = (c + shift) % 4
-        row_a.append("1" if phase in (0, 3) else ("2" if c >= 12 else "3"))
-        row_b.append("1" if phase in (1, 2) else ".")
-    row_a[0] = row_a[15] = "1"
-    return ["".join(row_a), "".join(row_b)]
+        inside = 1 <= c <= 14 and (c + shift) % 4 in (1, 2)
+        row.append(("2" if c >= 12 else "3") if inside else ".")
+    return ["".join(row)] * 2
 
 
 def _face(mood: str) -> dict[tuple[int, int], str]:
@@ -128,6 +127,18 @@ _ASCII["happy"] = [r.replace("o   o", "^   ^") for r in _ASCII["idle"]]
 _ASCII["blink"] = _ASCII["sleep"] = [r.replace("o   o", "-   -") for r in _ASCII["idle"]]
 
 
+def half_block(top: str, bottom: str, upper: bool = False) -> tuple[str, str]:
+    """Two stacked pixels in one cell, as (glyph, style): the lower half is drawn
+    on the colour of the upper one, or the other way round with ``upper``.
+
+    In many fonts a half block stops a little short of the edge of its cell, and
+    the background shows there as a thin line: pick the half whose background is
+    not seen next to it."""
+    if top == bottom:
+        return "█", f"{top} on {top}"
+    return ("▀", f"{top} on {bottom}") if upper else ("▄", f"{bottom} on {top}")
+
+
 def ghost(mood: str = "idle", step: int = 0, mode: str = "color") -> Text:
     """Boo in a mood. mode: color (Rich maps it down to 256 or 16 colours),
     mono (NO_COLOR: body lit, outline and face as gaps) or ascii (no Unicode)."""
@@ -144,7 +155,8 @@ def ghost(mood: str = "idle", step: int = 0, mode: str = "color") -> Text:
                 continue
             fg, bg = _TONES.get(top[x]), _TONES.get(bottom[x])
             if fg and bg:
-                text.append("▀", style=f"{fg} on {bg}")
+                glyph, style = half_block(fg, bg)
+                text.append(glyph, style=style)
             elif fg:
                 text.append("▀", style=fg)
             elif bg:
@@ -287,7 +299,8 @@ def spectrogram(
             a, b = grid[top_bin][x], grid[bottom_bin][x]
             fg = ramp(0.15 + 0.85 * math.log1p(a) / math.log1p(peak)) if a else empty
             bg = ramp(0.15 + 0.85 * math.log1p(b) / math.log1p(peak)) if b else empty
-            text.append("▀", style=f"{fg} on {bg}")
+            glyph, style = half_block(fg, bg, upper=a > b)  # the empty one behind
+            text.append(glyph, style=style)
         text.append("\n")
     text.append(" " * label_width + " └" + "─" * columns + "\n", style=BORDER)
     axis = [" "] * columns
