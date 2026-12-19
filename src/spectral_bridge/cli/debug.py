@@ -27,6 +27,7 @@ from spectral_bridge.cli.fleet import (
     name_option,
 )
 from spectral_bridge.cli.supervisor import socket_path
+from spectral_bridge.cli.visuals import visible
 
 _INK, _MUTED, _ICE = "#e8eef5", "#98a4b4", "#dff2fe"
 # never amber or red here: they mean waiting and failed
@@ -232,7 +233,7 @@ def render_trace(
         for i, entry in enumerate(logs):
             style = _FAIL if entry["level"] in ("ERROR", "CRITICAL") else _WARN if entry["level"] == "WARNING" else _MUTED
             stamp = time.strftime("%H:%M:%S", time.localtime(entry["ts"]))
-            lines.append(f"{stamp} {entry['source']:<7} {entry['message']}", style=style)
+            lines.append(f"{stamp} {entry['source']:<7} {visible(entry['message'])}", style=style)
             if i < len(logs) - 1:
                 lines.append("\n")
         grid.add_row("logs", lines)
@@ -253,7 +254,7 @@ def _outcome(record: dict[str, Any]) -> Text:
         (f"   {EXPLAIN.get(origin or '', '')}", _INK),
     )
     if record.get("message"):
-        text.append(f"\n{record['message']}", style=_FAIL)
+        text.append(f"\n{visible(record['message'])}", style=_FAIL)
     return text
 
 
@@ -279,10 +280,10 @@ def _chain(record: dict[str, Any]) -> Text | None:
     if not previous and not current:
         return None
     text = Text()
-    text.append(previous or "start", style=_MUTED)
+    text.append(visible(previous or "start"), style=_MUTED)
     text.append(" → ", style=_DIM)
     if current:
-        text.append(current, style=_INK)
+        text.append(visible(current), style=_INK)
     elif previous and record["status"] in (400, 404):
         # refused because of the id it continues from; other failures (a
         # timeout, a 500) say nothing about the chain
@@ -364,7 +365,7 @@ def _body(
         more = f"{len(lines) - keep} more lines" if keep else f"{len(lines)} lines of JSON"
         lines = [*lines[:keep], f"… {more}: {more_hint}"]
     style = _FAIL if which == "response" and not record.get("ok", True) else _INK
-    head.append("\n".join(lines), style=style)
+    head.append(visible("\n".join(lines)), style=style)
     redacted = record.get("redacted")
     if which == "request" and redacted:
         head.append(f"\n{redacted} field{'s' if redacted > 1 else ''} redacted", style=_WARN)

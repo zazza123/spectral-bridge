@@ -591,3 +591,21 @@ def test_conversation_gathers_turns_from_memory_and_the_store(runtime_dir):
     assert [r["turn"] for r in records] == [1, 2, 3]
     assert [(r["request_body"] or {}).get("input") for r in records] == ["first", "second", None]
     assert supervisor.conversation({"id": "nope"})["ok"] is False
+
+
+def test_bodies_in_flight_are_redacted_too(runtime_dir):
+    spec = {"one": {"key_env": "K1", "adapter_url": "http://127.0.0.1:1", "capture": "full", "redact": ["password"]}}
+    supervisor = Supervisor(_manifest("ws://127.0.0.1:1", spec, {"K1": "good"}))
+    record = RequestRecord("live-1", "/v1/responses", 1.0, conversation="live-1", turn=1)
+    record.request_body = {"input": "hi", "password": "hunter2"}
+    other = RequestRecord("live-2", "/v1/responses", 2.0, conversation="live-1", turn=2)
+    other.request_body = {"password": "hunter2"}
+    supervisor.agents["one"].client = type("Client", (), {"in_flight": [record, other]})()
+
+    for answer in (
+        supervisor.requests({}),
+        supervisor.trace({"id": "live-1"}),
+        supervisor.conversation({"id": "live-1"}),
+    ):
+        assert "hunter2" not in json.dumps(answer) and "[redacted]" in json.dumps(answer)
+    assert record.request_body["password"] == "hunter2"  # what the adapter gets is untouched
