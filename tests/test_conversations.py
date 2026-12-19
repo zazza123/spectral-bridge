@@ -109,3 +109,36 @@ def test_messages_are_read_from_every_shape():
     assert split_history([("user", "q"), ("call", "f({})"), ("tool", "42")])[1] == [("tool", "42")]
     tools = {"role": "assistant", "content": None, "tool_calls": [{"function": {"name": "f", "arguments": "{}"}}]}
     assert reply_messages({"choices": [{"message": tools}]}) == [("call", "f({})")]
+
+
+def test_hostile_bodies_never_raise_and_never_pile_up(monkeypatch):
+    deep = []
+    for _ in range(100_000):
+        deep = [deep]
+    c = Client()
+    for item in (
+        {"type": "function_call", "name": deep, "arguments": deep},
+        {"type": "function_call_output", "output": deep},
+        {"role": "assistant", "tool_calls": [{"function": {"name": deep}}]},
+    ):
+        body = {"input": [item]}
+        c.finish(c.start(body), body, {"output": [item]})
+
+    def broken(*_):
+        raise RecursionError
+
+    with monkeypatch.context() as patch:
+        patch.setattr("spectral_bridge.conversations.request_messages", broken)
+        record = c.start({"messages": []})
+        c.finish(record, {}, {})
+    assert (record.conversation, record.turn) == (record.request_id, None)
+
+    long = c.start({"conversation_id": "x" * 100_000, "turn": 1})
+    assert len(long.conversation) < 100
+
+    monkeypatch.setattr("spectral_bridge.conversations.MAX_LINKS", 50)
+    for i in range(300):
+        c.respond("same" if i % 2 else str(i), new_id=f"{i}" * 1000)
+        c.chat([user("same")], "reply")
+    links = c.tracker._links
+    assert sum(map(len, links.values())) == c.tracker._count <= 50 and max(map(len, links)) < 100

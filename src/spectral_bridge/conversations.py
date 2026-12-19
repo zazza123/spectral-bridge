@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -25,8 +26,12 @@ from typing import Any
 
 from spectral_bridge.events import RequestRecord
 
+logger = logging.getLogger("spectral_bridge.conversations")
+
 #: how many answered turns a tracker remembers
 MAX_LINKS = 10_000
+#: a longer conversation id is replaced by its hash
+MAX_ID_CHARS = 256
 
 
 def _text(content: Any) -> str:
@@ -39,6 +44,12 @@ def _text(content: Any) -> str:
     return ""
 
 
+def _call(function: dict[str, Any]) -> str:
+    # strings only: the values come from outside, and may be nested without end
+    name, arguments = function.get("name"), function.get("arguments")
+    return f"{name if isinstance(name, str) else '?'}({arguments if isinstance(arguments, str) else ''})"
+
+
 def _calls(message: dict[str, Any]) -> list[tuple[str, str]]:
     """The tool calls of a Chat Completions message, one line each."""
     calls = message.get("tool_calls")
@@ -46,7 +57,7 @@ def _calls(message: dict[str, Any]) -> list[tuple[str, str]]:
     for call in calls if isinstance(calls, list) else []:
         function = call.get("function") if isinstance(call, dict) else None
         if isinstance(function, dict):
-            found.append(("call", f"{function.get('name')}({function.get('arguments') or ''})"))
+            found.append(("call", _call(function)))
     return found
 
 
@@ -73,10 +84,10 @@ def _items(items: Any) -> list[tuple[str, str]]:
                 found.append((item["role"], text))
             found.extend(calls)
         elif item.get("type") == "function_call":
-            found.append(("call", f"{item.get('name')}({item.get('arguments') or ''})"))
+            found.append(("call", _call(item)))
         elif item.get("type") == "function_call_output":
             output = item.get("output")
-            found.append(("tool", output if isinstance(output, str) else json.dumps(output)))
+            found.append(("tool", _text(output)))
     return found
 
 
@@ -109,24 +120,43 @@ class _Link:
 
 
 class ConversationTracker:
-    """Sets ``conversation`` and ``turn`` on the records of one client."""
+    """Sets ``conversation`` and ``turn`` on the records of one client.
+
+    Best effort: bodies come from outside, and one it cannot read leaves the
+    request a conversation of its own, never unanswered.
+    """
 
     def __init__(self) -> None:
         self._key = os.urandom(16)
         self._links: OrderedDict[str, list[_Link]] = OrderedDict()
+        self._count = 0  # links in all of the lists
         #: the turn each request in flight continues
         self._parents: dict[str, _Link] = {}
 
     def start(self, record: RequestRecord, body: Any) -> None:
+        try:
+            self._start(record, body)
+        except Exception as exc:  # RecursionError included
+            logger.warning("cannot tell the conversation of %s (%s)", record.request_id, type(exc).__name__)
+            record.conversation, record.turn = record.request_id, None
+
+    def finish(self, record: RequestRecord, body: Any, answer: Any) -> None:
+        try:
+            self._finish(record, body, answer)
+        except Exception as exc:
+            logger.warning("cannot follow the conversation of %s (%s)", record.request_id, type(exc).__name__)
+
+    def _start(self, record: RequestRecord, body: Any) -> None:
         if isinstance(body, dict) and isinstance(body.get("conversation_id"), str):
-            record.conversation = body["conversation_id"]
+            name = body["conversation_id"]
+            record.conversation = name if len(name) <= MAX_ID_CHARS else self._digest(name)
             turn = body.get("turn")
             record.turn = turn if isinstance(turn, int) and not isinstance(turn, bool) else None
             return
         record.conversation, record.turn = record.request_id, 1
         history, _ = split_history(request_messages(body))
         if record.previous_response_id:
-            key, unseen = f"id:{record.previous_response_id}", None
+            key, unseen = self._digest(f"id:{record.previous_response_id}"), None
         elif history:
             # its turn number is still known when the earlier turns are not
             key, unseen = self._hash(history), 1 + sum(role == "user" for role, _ in history)
@@ -142,7 +172,7 @@ class ConversationTracker:
         record.conversation = link.conversation
         record.turn = link.turn + 1 if link.turn is not None else None
 
-    def finish(self, record: RequestRecord, body: Any, answer: Any) -> None:
+    def _finish(self, record: RequestRecord, body: Any, answer: Any) -> None:
         parent = self._parents.pop(record.request_id, None)
         if not record.ok:
             if parent is not None:
@@ -152,7 +182,7 @@ class ConversationTracker:
             return
         link = _Link(record.conversation, record.turn)
         if record.response_id:
-            self._remember(f"id:{record.response_id}", link)
+            self._remember(self._digest(f"id:{record.response_id}"), link)
         messages = request_messages(body)
         reply = reply_messages(answer)
         if messages and reply:
@@ -165,11 +195,16 @@ class ConversationTracker:
     def _remember(self, key: str, link: _Link) -> None:
         links = self._links.setdefault(key, [])
         links.append(link)
-        del links[:-100]  # identical openings, repeated forever
+        self._count += 1
+        if len(links) > 100:  # identical openings, repeated forever
+            del links[0]
+            self._count -= 1
         self._links.move_to_end(key)
-        while len(self._links) > MAX_LINKS:
-            self._links.popitem(last=False)
+        while self._count > MAX_LINKS:
+            self._count -= len(self._links.popitem(last=False)[1])
 
     def _hash(self, messages: list[tuple[str, str]]) -> str:
-        data = json.dumps([(role, text.strip()) for role, text in messages])
-        return hashlib.blake2b(data.encode("utf-8", "surrogatepass"), key=self._key, digest_size=16).hexdigest()
+        return self._digest(json.dumps([(role, text.strip()) for role, text in messages]))
+
+    def _digest(self, text: str) -> str:
+        return hashlib.blake2b(text.encode("utf-8", "surrogatepass"), key=self._key, digest_size=16).hexdigest()

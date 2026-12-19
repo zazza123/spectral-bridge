@@ -174,6 +174,18 @@ class AgentRuntime:
             self.store.put(self.spec.name, entry)
         record.request_body = record.response_body = None
 
+    def row(self, record: RequestRecord) -> dict[str, Any]:
+        """A record as the control socket answers it. One in flight still has
+        its body: redacted here, as it will be on disk."""
+        row = {**record_to_dict(record), "agent": self.spec.name}
+        redacted = 0
+        for key in ("request_body", "response_body"):
+            row[key], count = redact(row[key], self.spec.redact)
+            redacted += count
+        if redacted:
+            row["redacted"] = redacted
+        return row
+
     def deadline(self) -> dict[str, Any]:
         """The timeouts a request of this agent runs under, and which binds."""
         bridge = self.spec.request_timeout
@@ -625,9 +637,7 @@ class Supervisor:
             for record in [*live, *agent.records]:
                 if errors_only and (record.ok or not record.done):
                     continue
-                row = record_to_dict(record)
-                row["agent"] = name
-                rows.append(row)
+                rows.append(agent.row(record))
         rows.sort(key=lambda r: (r["status"] is not None, -r["started_at"]))
         if isinstance(limit, int) and limit >= 0:
             rows = rows[:limit]
@@ -640,13 +650,11 @@ class Supervisor:
         if not prefix:
             return {"ok": False, "error": "give a request id, or a prefix of one"}
         matches: dict[str, dict[str, Any]] = {}
-        for name, agent in self.agents.items():
+        for agent in self.agents.values():
             live = agent.client.in_flight if agent.client else []
             for record in [*live, *agent.records]:
                 if record.request_id.startswith(prefix):
-                    row = record_to_dict(record)
-                    row["agent"] = name
-                    matches[record.request_id] = row
+                    matches[record.request_id] = agent.row(record)
         stored: dict[str, dict[str, Any]] = {}
         for entry in self.store.find(prefix):  # newest first
             stored.setdefault(entry["request_id"], entry)
@@ -714,7 +722,7 @@ class Supervisor:
             live = agent.client.in_flight if agent and agent.client else []
             for record in [*live, *(list(agent.records) if agent else [])]:
                 if record.conversation == wanted and record.request_id not in rows:
-                    rows[record.request_id] = {**record_to_dict(record), "agent": name}
+                    rows[record.request_id] = agent.row(record)
             for entry in self.store.entries([name]):
                 if entry.get("conversation") != wanted:
                     continue

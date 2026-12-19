@@ -7,6 +7,7 @@ Needs Rich only, so the plain commands can use it without the ``[cli]`` extra.
 from __future__ import annotations
 
 import math
+import re
 from typing import Any
 
 from rich.text import Text
@@ -125,6 +126,12 @@ _ASCII = {
 }
 _ASCII["happy"] = [r.replace("o   o", "^   ^") for r in _ASCII["idle"]]
 _ASCII["blink"] = _ASCII["sleep"] = [r.replace("o   o", "-   -") for r in _ASCII["idle"]]
+
+
+def visible(text: str) -> str:
+    """Text from outside (bots, users, logs) with its control characters spelled
+    out, so that it cannot send escape sequences to the terminal."""
+    return re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", lambda m: f"\\x{ord(m[0]):02x}", text)
 
 
 def half_block(top: str, bottom: str, upper: bool = False) -> tuple[str, str]:

@@ -60,6 +60,7 @@ from spectral_bridge.cli.visuals import (
     sparkline,
     spectrogram,
     title,
+    visible,
 )
 
 THEME = Theme(
@@ -522,7 +523,7 @@ class RequestsTable(BrowseTable):
         return {
             "time": Text(time.strftime("%H:%M:%S", time.localtime(turns[0]["started_at"])), style=DIM),
             "agent": Text(group["agent"], style=ICE),
-            "id": Text(group["conversation"][:8], style=f"bold {INK}"),
+            "id": Text(visible(group["conversation"][:8]), style=f"bold {INK}"),
             "turn": Text(f"{count:>5}", style=INK),
             "status": status_text(telling),
             "origin": origin_text(telling),
@@ -581,7 +582,7 @@ class LogsTable(BrowseTable):
         request = request_of(item, self.ids)
         color = level_color(item)
         width = self.widths["message"]
-        message = " ".join(item["message"].split())
+        message = visible(" ".join(item["message"].split()))
         if len(message) > width:
             message = f"{message[: width - 1]}…"
         return {
@@ -1316,7 +1317,7 @@ class LogScreen(ModalScreen):
         ):
             text.append(f"{label:<10}", style=DIM)
             text.append(f"{value}\n", style=color)
-        text.append(f"\n{readable(entry['message'])}", style=level_color(entry))
+        text.append(f"\n{visible(readable(entry['message']))}", style=level_color(entry))
         self.query_one("#log-entry", Static).update(text)
         self.query_one("#log-box").border_title = f"log line {self.index + 1} of {len(self.entries)}"
 

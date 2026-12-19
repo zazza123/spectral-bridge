@@ -10,7 +10,7 @@ from rich.table import Table
 from rich.text import Text
 
 from spectral_bridge.cli.fleet import _ms
-from spectral_bridge.cli.visuals import ACCENT, AMBER, DIM, ICE, INK, MUTED, RED
+from spectral_bridge.cli.visuals import ACCENT, AMBER, DIM, ICE, INK, MUTED, RED, visible
 from spectral_bridge.conversations import reply_messages, request_messages, split_history
 
 #: role to label and colour; red and amber keep their meaning, failed and waiting
@@ -61,7 +61,7 @@ def speech(lines: list[tuple[str, str]], faded: bool = False) -> Table:
         label, color = SPEAKERS.get(role, (role[:9], MUTED))
         body = color if role in ("error", "note", "call", "tool", "system", "developer") else INK
         grid.add_row(
-            Text(label, style=DIM if faded else f"bold {color}"), Text(text or "(empty)", style=DIM if faded else body)
+            Text(visible(label), style=DIM if faded else f"bold {color}"), Text(visible(text) or "(empty)", style=DIM if faded else body)
         )
     return grid
 

@@ -557,3 +557,12 @@ def test_follow_logs_thread_stops_with_the_app():
     stop = threading.Event()
     stop.set()
     FakeSource().follow_logs(lambda e: None, stop)  # returns at once when stopped
+
+
+def test_text_from_outside_cannot_control_the_terminal():
+    from spectral_bridge.cli.monitor.transcript import speech
+
+    out = io.StringIO()
+    Console(file=out, width=100, color_system=None).print(speech([("user", "a\x1b]52;c;eA==\x07b\x9bc\nd"), ("x\x1b[2J", "y")]))
+    assert "\x1b" not in out.getvalue() and "\x9b" not in out.getvalue()
+    assert "\\x1b]52" in out.getvalue()
